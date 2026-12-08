@@ -24,6 +24,7 @@ export async function POST(
       );
     }
 
+    const { id } = await context.params;
     const body = await req.json();
     const { attemptId, questionId, selectedOption } = body;
 
@@ -38,15 +39,17 @@ export async function POST(
       attemptId,
       questionId,
       session.id,
-      selectedOption || null
+      selectedOption || null,
+      id
     );
 
     return NextResponse.json(result);
   } catch (error: any) {
     console.error('Save MCQ answer error:', error);
+    const status = error?.status && typeof error.status === 'number' ? error.status : 400;
     return NextResponse.json(
       { success: false, error: error?.message || 'Failed to auto-save answer.' },
-      { status: 400 }
+      { status }
     );
   }
 }

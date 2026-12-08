@@ -63,6 +63,8 @@ export async function POST(req: NextRequest) {
       description: body.description || `30 MCQs Assessment, 2 marks each (Total 60 Marks).`,
       instructions: body.instructions || `Select one answer (A-D). Python 3.x syntax. Server-side evaluation.`,
       year: Number(body.year || imp.academic_year || 2),
+      department: body.department || 'ALL',
+      question_bank: body.question_bank || `import:${importId}`,
       duration_minutes: body.duration_minutes ? Number(body.duration_minutes) : 60,
       question_count: body.question_count ? Number(body.question_count) : stagedQuestions.length,
       marks_per_question: body.marks_per_question ? Number(body.marks_per_question) : 2,

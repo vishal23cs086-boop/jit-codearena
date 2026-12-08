@@ -20,7 +20,15 @@ import {
   ChevronRight,
   TrendingUp,
 } from 'lucide-react';
-import { exportToCsv } from '@/lib/utils';
+import {
+  exportToCsv,
+  ELIGIBLE_STUDENT_DEPARTMENTS,
+  ACADEMIC_YEARS,
+  formatDepartmentLabel,
+  departmentBadgeClasses,
+  formatTestTypeLabel,
+  ordinalYear,
+} from '@/lib/utils';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { StudentProfileDrawer } from '@/components/admin/StudentProfileDrawer';
 
@@ -35,6 +43,7 @@ interface RankingRecord {
   test_id: string;
   test_title: string;
   test_type: string;
+  test_department?: string;
   score: number;
   max_score: number;
   percentage: number;
@@ -54,6 +63,7 @@ interface AssessmentOption {
   title: string;
   code?: string;
   year?: number;
+  department?: string;
   test_type?: string;
 }
 
@@ -65,12 +75,21 @@ export default function AdminRankingsPage() {
 
   // Filters
   const [selectedTestId, setSelectedTestId] = useState<string>('all');
+  const [selectedDepartment, setSelectedDepartment] = useState<string>('all');
   const [selectedYear, setSelectedYear] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
+  const [combineTests, setCombineTests] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Selected student for Profile Drawer
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const tid = new URLSearchParams(window.location.search).get('testId');
+      if (tid) setSelectedTestId(tid);
+    }
+  }, []);
 
   // Load assessments for filter dropdown
   useEffect(() => {
@@ -95,6 +114,9 @@ export default function AdminRankingsPage() {
       const params = new URLSearchParams();
       if (selectedTestId && selectedTestId !== 'all') {
         params.set('testId', selectedTestId);
+      }
+      if (selectedDepartment && selectedDepartment !== 'all') {
+        params.set('department', selectedDepartment);
       }
       if (selectedYear && selectedYear !== 'all') {
         params.set('year', selectedYear);
@@ -124,7 +146,41 @@ export default function AdminRankingsPage() {
 
   useEffect(() => {
     fetchRankings();
-  }, [selectedTestId, selectedYear, selectedStatus, searchQuery]);
+  }, [selectedTestId, selectedDepartment, selectedYear, selectedStatus, searchQuery]);
+
+  // Group rankings independently per test unless a single test or explicit Combine toggle is active
+  const groupedRankings = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        test_id: string;
+        test_title: string;
+        test_type: string;
+        test_department: string;
+        rows: RankingRecord[];
+      }
+    >();
+
+    for (const row of rankings) {
+      const key = row.test_id || 'unknown';
+      if (!groups.has(key)) {
+        groups.set(key, {
+          test_id: key,
+          test_title: row.test_title,
+          test_type: row.test_type,
+          test_department: row.test_department || 'ALL',
+          rows: [],
+        });
+      }
+      const bucket = groups.get(key)!;
+      bucket.rows.push({
+        ...row,
+        rank: bucket.rows.length + 1,
+      });
+    }
+
+    return Array.from(groups.values());
+  }, [rankings]);
 
   // Derived Summary Statistics
   const topCandidate = rankings.length > 0 ? rankings[0] : null;
@@ -284,7 +340,7 @@ export default function AdminRankingsPage() {
 
       {/* Filter and Search Bar */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           {/* Assessment Filter */}
           <div>
             <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
@@ -295,10 +351,29 @@ export default function AdminRankingsPage() {
               onChange={(e) => setSelectedTestId(e.target.value)}
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
-              <option value="all">All Assessments</option>
+              <option value="all">All Assessments (Separate Tables)</option>
               {assessments.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.title} {a.year ? `(Year ${a.year})` : ''}
+                  {a.title} ({a.department ? formatDepartmentLabel(a.department) : 'All Depts'} • Year {a.year || '?'})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Department Filter */}
+          <div>
+            <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+              Department
+            </label>
+            <select
+              value={selectedDepartment}
+              onChange={(e) => setSelectedDepartment(e.target.value)}
+              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="all">All Departments</option>
+              {ELIGIBLE_STUDENT_DEPARTMENTS.map((d) => (
+                <option key={d} value={d}>
+                  {d}
                 </option>
               ))}
             </select>
@@ -315,8 +390,11 @@ export default function AdminRankingsPage() {
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="all">All Academic Years</option>
-              <option value="2">Year 2 (Sophomore)</option>
-              <option value="3">Year 3 (Junior)</option>
+              {ACADEMIC_YEARS.map((y) => (
+                <option key={y} value={String(y)}>
+                  {ordinalYear(y)} Year (Year {y})
+                </option>
+              ))}
             </select>
           </div>
 
@@ -355,208 +433,273 @@ export default function AdminRankingsPage() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-100">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-700">{rankings.length}</span> candidates matched criteria
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500 pt-2 border-t border-slate-100">
+          <div className="flex items-center gap-4 flex-wrap">
+            <span>
+              <span className="font-semibold text-slate-700">{rankings.length}</span> candidates matched across{' '}
+              <span className="font-semibold text-slate-700">{groupedRankings.length}</span> test(s)
+            </span>
+            {selectedTestId === 'all' && groupedRankings.length > 1 && (
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={combineTests}
+                  onChange={(e) => setCombineTests(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                <span>Combine separate tests into single ranking table</span>
+              </label>
+            )}
           </div>
           <span className="text-[11px] text-slate-400 hidden sm:inline">
-            Rankings reflect real-time database attempts. Submissions with zero unanswered questions rank higher.
+            Rankings stay independent per test by default. Submissions with zero unanswered questions rank higher.
           </span>
         </div>
       </div>
 
-      {/* Main Leaderboard Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        {loading ? (
-          <div className="py-24 text-center space-y-3">
-            <RefreshCw className="w-7 h-7 text-indigo-600 animate-spin mx-auto" />
-            <p className="text-xs font-medium text-slate-500">Calculating server rankings from Turso database...</p>
-          </div>
-        ) : rankings.length === 0 ? (
-          <div className="py-16">
-            <EmptyState
-              title="No Leaderboard Records Found"
-              description="No assessment attempts matched your selected filter criteria. Try adjusting the assessment or academic year filters."
-              action={{
-                label: 'Reset Filters',
-                onClick: () => {
-                  setSelectedTestId('all');
-                  setSelectedYear('all');
-                  setSelectedStatus('all');
-                  setSearchQuery('');
+      {/* Main Leaderboard Table(s) */}
+      {loading ? (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs py-24 text-center space-y-3">
+          <RefreshCw className="w-7 h-7 text-indigo-600 animate-spin mx-auto" />
+          <p className="text-xs font-medium text-slate-500">Calculating server rankings from Turso database...</p>
+        </div>
+      ) : rankings.length === 0 ? (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs py-16">
+          <EmptyState
+            title="No Leaderboard Records Found"
+            description="No assessment attempts matched your selected filter criteria. Try adjusting the assessment, department, or academic year filters."
+            action={{
+              label: 'Reset Filters',
+              onClick: () => {
+                setSelectedTestId('all');
+                setSelectedDepartment('all');
+                setSelectedYear('all');
+                setSelectedStatus('all');
+                setSearchQuery('');
+              },
+            }}
+          />
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {(selectedTestId === 'all' && !combineTests
+            ? groupedRankings
+            : [
+                {
+                  test_id: selectedTestId,
+                  test_title:
+                    selectedTestId === 'all'
+                      ? 'Combined Multi-Assessment Leaderboard'
+                      : groupedRankings[0]?.test_title || 'Assessment Leaderboard',
+                  test_type: groupedRankings[0]?.test_type || '',
+                  test_department: groupedRankings[0]?.test_department || 'ALL',
+                  rows: rankings,
                 },
-              }}
-            />
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[11px]">
-                  <th className="py-3.5 px-4 text-center w-16">Rank</th>
-                  <th className="py-3.5 px-4">Candidate Information</th>
-                  <th className="py-3.5 px-3">Dept & Year</th>
-                  <th className="py-3.5 px-3">Assessment</th>
-                  <th className="py-3.5 px-3 text-center">Score / Marks</th>
-                  <th className="py-3.5 px-3 text-center">Percentage</th>
-                  <th className="py-3.5 px-3 text-center">Time Taken</th>
-                  <th className="py-3.5 px-3 text-center">Answered</th>
-                  <th className="py-3.5 px-3 text-center">Status</th>
-                  <th className="py-3.5 px-3">Completed At</th>
-                  <th className="py-3.5 px-4 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-sans">
-                {rankings.map((r) => {
-                  const isTop1 = r.rank === 1;
-                  const isTop2 = r.rank === 2;
-                  const isTop3 = r.rank === 3;
+              ]
+          ).map((group) => {
+            const groupCompleted = group.rows.filter(
+              (r) => r.status === 'completed' || r.status === 'submitted' || r.status === 'auto_submitted'
+            ).length;
+            const groupAvg =
+              group.rows.length > 0
+                ? Math.round((group.rows.reduce((s, r) => s + r.score, 0) / group.rows.length) * 10) / 10
+                : 0;
+            const groupTop = group.rows[0]?.score ?? 0;
 
-                  return (
-                    <tr
-                      key={r.attempt_id}
-                      className={`hover:bg-slate-50/80 transition-colors ${
-                        isTop1 ? 'bg-amber-50/30' : isTop2 ? 'bg-slate-50/30' : isTop3 ? 'bg-orange-50/20' : ''
-                      }`}
-                    >
-                      {/* Rank Column */}
-                      <td className="py-3.5 px-4 text-center">
-                        {isTop1 ? (
-                          <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-black shadow-xs" title="1st Place">
-                            <Trophy className="w-4 h-4 text-amber-600" />
-                          </div>
-                        ) : isTop2 ? (
-                          <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-slate-200 text-slate-800 border border-slate-300 font-black shadow-xs" title="2nd Place">
-                            <Medal className="w-4 h-4 text-slate-600" />
-                          </div>
-                        ) : isTop3 ? (
-                          <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-orange-100 text-orange-900 border border-orange-300 font-black shadow-xs" title="3rd Place">
-                            <Award className="w-4 h-4 text-orange-600" />
-                          </div>
-                        ) : (
-                          <span className="font-mono font-bold text-slate-600 text-sm">
-                            #{r.rank}
-                          </span>
-                        )}
-                      </td>
+            return (
+              <div key={group.test_id} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                <div className="px-5 py-4 bg-slate-50/80 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-sm font-extrabold text-slate-900">{group.test_title}</h2>
+                    {group.test_department && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${departmentBadgeClasses(group.test_department)}`}>
+                        {formatDepartmentLabel(group.test_department)}
+                      </span>
+                    )}
+                    {group.test_type && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        {formatTestTypeLabel(group.test_type)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600">
+                    <span>Participants: <strong>{group.rows.length}</strong></span>
+                    <span>Submissions: <strong className="text-emerald-700">{groupCompleted}</strong></span>
+                    <span>Avg: <strong>{groupAvg}</strong></span>
+                    <span>Top: <strong className="text-amber-700">{groupTop}</strong></span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[11px]">
+                        <th className="py-3.5 px-4 text-center w-16">Rank</th>
+                        <th className="py-3.5 px-4">Candidate Information</th>
+                        <th className="py-3.5 px-3">Dept & Year</th>
+                        <th className="py-3.5 px-3">Assessment</th>
+                        <th className="py-3.5 px-3 text-center">Score / Marks</th>
+                        <th className="py-3.5 px-3 text-center">Percentage</th>
+                        <th className="py-3.5 px-3 text-center">Time Taken</th>
+                        <th className="py-3.5 px-3 text-center">Answered</th>
+                        <th className="py-3.5 px-3 text-center">Status</th>
+                        <th className="py-3.5 px-3">Completed At</th>
+                        <th className="py-3.5 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-sans">
+                      {group.rows.map((r) => {
+                        const isTop1 = r.rank === 1;
+                        const isTop2 = r.rank === 2;
+                        const isTop3 = r.rank === 3;
 
-                      {/* Student Info */}
-                      <td className="py-3.5 px-4">
-                        <button
-                          onClick={() => setSelectedStudentId(r.student_id)}
-                          className="text-left group cursor-pointer"
-                        >
-                          <span className="font-bold text-slate-900 block group-hover:text-indigo-600 group-hover:underline transition">
-                            {r.student_name}
-                          </span>
-                          <span className="text-[11px] font-mono text-indigo-600 font-semibold block">
-                            {r.register_number}
-                          </span>
-                        </button>
-                      </td>
-
-                      {/* Dept & Year */}
-                      <td className="py-3.5 px-3">
-                        <span className="font-semibold text-slate-800 block">{r.department}</span>
-                        <span className="text-[11px] text-slate-400">Year {r.year}</span>
-                      </td>
-
-                      {/* Assessment */}
-                      <td className="py-3.5 px-3 max-w-[180px]">
-                        <span className="font-semibold text-slate-800 block truncate" title={r.test_title}>
-                          {r.test_title}
-                        </span>
-                        <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-mono font-bold uppercase bg-slate-100 text-slate-600">
-                          {r.test_type}
-                        </span>
-                      </td>
-
-                      {/* Score */}
-                      <td className="py-3.5 px-3 text-center">
-                        <span className="font-mono font-black text-sm text-slate-900 block">
-                          {r.score}
-                        </span>
-                        <span className="text-[10px] font-mono text-slate-400">
-                          / {r.max_score} pts
-                        </span>
-                      </td>
-
-                      {/* Percentage */}
-                      <td className="py-3.5 px-3 text-center">
-                        <span className="font-mono font-bold text-xs text-indigo-700">
-                          {r.percentage}%
-                        </span>
-                        <div className="w-12 h-1.5 bg-slate-100 rounded-full mx-auto mt-1 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              r.percentage >= 75 ? 'bg-emerald-500' : r.percentage >= 50 ? 'bg-indigo-500' : 'bg-amber-500'
+                        return (
+                          <tr
+                            key={r.attempt_id}
+                            className={`hover:bg-slate-50/80 transition-colors ${
+                              isTop1 ? 'bg-amber-50/30' : isTop2 ? 'bg-slate-50/30' : isTop3 ? 'bg-orange-50/20' : ''
                             }`}
-                            style={{ width: `${Math.min(100, Math.max(5, r.percentage))}%` }}
-                          />
-                        </div>
-                      </td>
+                          >
+                            {/* Rank Column */}
+                            <td className="py-3.5 px-4 text-center">
+                              {isTop1 ? (
+                                <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-black shadow-xs" title="1st Place">
+                                  <Trophy className="w-4 h-4 text-amber-600" />
+                                </div>
+                              ) : isTop2 ? (
+                                <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-slate-200 text-slate-800 border border-slate-300 font-black shadow-xs" title="2nd Place">
+                                  <Medal className="w-4 h-4 text-slate-600" />
+                                </div>
+                              ) : isTop3 ? (
+                                <div className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-orange-100 text-orange-900 border border-orange-300 font-black shadow-xs" title="3rd Place">
+                                  <Award className="w-4 h-4 text-orange-600" />
+                                </div>
+                              ) : (
+                                <span className="font-mono font-bold text-slate-600 text-sm">
+                                  #{r.rank}
+                                </span>
+                              )}
+                            </td>
 
-                      {/* Time Taken */}
-                      <td className="py-3.5 px-3 text-center font-mono font-semibold text-slate-700">
-                        {r.time_taken_display}
-                      </td>
+                            {/* Student Info */}
+                            <td className="py-3.5 px-4">
+                              <button
+                                onClick={() => setSelectedStudentId(r.student_id)}
+                                className="text-left group cursor-pointer"
+                              >
+                                <span className="font-bold text-slate-900 block group-hover:text-indigo-600 group-hover:underline transition">
+                                  {r.student_name}
+                                </span>
+                                <span className="text-[11px] font-mono text-indigo-600 font-semibold block">
+                                  {r.register_number}
+                                </span>
+                              </button>
+                            </td>
 
-                      {/* Answered Questions */}
-                      <td className="py-3.5 px-3 text-center">
-                        <span className={`font-mono text-xs font-bold ${
-                          r.attempted_questions >= r.total_questions ? 'text-emerald-700' : 'text-amber-700'
-                        }`}>
-                          {r.attempted_questions} / {r.total_questions}
-                        </span>
-                      </td>
+                            {/* Dept & Year */}
+                            <td className="py-3.5 px-3">
+                              <span className="font-semibold text-slate-800 block">{r.department}</span>
+                              <span className="text-[11px] text-slate-400">Year {r.year}</span>
+                            </td>
 
-                      {/* Status */}
-                      <td className="py-3.5 px-3 text-center">
-                        {r.status === 'terminated' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-rose-50 text-rose-700 border border-rose-200" title={r.termination_reason || 'Disqualified'}>
-                            <AlertTriangle className="w-3 h-3 text-rose-600" />
-                            Terminated
-                          </span>
-                        ) : r.status === 'completed' || r.status === 'submitted' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                            Completed
-                          </span>
-                        ) : r.status === 'auto_submitted' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-purple-50 text-purple-700 border border-purple-200">
-                            <Clock className="w-3 h-3 text-purple-600" />
-                            Auto-Sub
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
-                            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
-                            In Progress
-                          </span>
-                        )}
-                      </td>
+                            {/* Assessment */}
+                            <td className="py-3.5 px-3 max-w-[180px]">
+                              <span className="font-semibold text-slate-800 block truncate" title={r.test_title}>
+                                {r.test_title}
+                              </span>
+                              <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-mono font-bold uppercase bg-slate-100 text-slate-600">
+                                {r.test_type}
+                              </span>
+                            </td>
 
-                      {/* Completed At */}
-                      <td className="py-3.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                        {r.end_time ? new Date(r.end_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'}
-                      </td>
+                            {/* Score */}
+                            <td className="py-3.5 px-3 text-center">
+                              <span className="font-mono font-black text-sm text-slate-900 block">
+                                {r.score}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400">
+                                / {r.max_score} pts
+                              </span>
+                            </td>
 
-                      {/* Actions */}
-                      <td className="py-3.5 px-4 text-right">
-                        <button
-                          onClick={() => setSelectedStudentId(r.student_id)}
-                          className="px-2.5 py-1 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 font-semibold rounded-lg text-xs transition border border-slate-200 cursor-pointer"
-                        >
-                          Profile
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                            {/* Percentage */}
+                            <td className="py-3.5 px-3 text-center">
+                              <span className="font-mono font-bold text-xs text-indigo-700">
+                                {r.percentage}%
+                              </span>
+                              <div className="w-12 h-1.5 bg-slate-100 rounded-full mx-auto mt-1 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    r.percentage >= 75 ? 'bg-emerald-500' : r.percentage >= 50 ? 'bg-indigo-500' : 'bg-amber-500'
+                                  }`}
+                                  style={{ width: `${Math.min(100, Math.max(5, r.percentage))}%` }}
+                                />
+                              </div>
+                            </td>
+
+                            {/* Time Taken */}
+                            <td className="py-3.5 px-3 text-center font-mono font-semibold text-slate-700">
+                              {r.time_taken_display}
+                            </td>
+
+                            {/* Answered Questions */}
+                            <td className="py-3.5 px-3 text-center">
+                              <span className={`font-mono text-xs font-bold ${
+                                r.attempted_questions >= r.total_questions ? 'text-emerald-700' : 'text-amber-700'
+                              }`}>
+                                {r.attempted_questions} / {r.total_questions}
+                              </span>
+                            </td>
+
+                            {/* Status */}
+                            <td className="py-3.5 px-3 text-center">
+                              {r.status === 'terminated' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-rose-50 text-rose-700 border border-rose-200" title={r.termination_reason || 'Disqualified'}>
+                                  <AlertTriangle className="w-3 h-3 text-rose-600" />
+                                  Terminated
+                                </span>
+                              ) : r.status === 'completed' || r.status === 'submitted' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  Completed
+                                </span>
+                              ) : r.status === 'auto_submitted' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-purple-50 text-purple-700 border border-purple-200">
+                                  <Clock className="w-3 h-3 text-purple-600" />
+                                  Auto-Sub
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                                  In Progress
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Completed At */}
+                            <td className="py-3.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                              {r.end_time ? new Date(r.end_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'}
+                            </td>
+
+                            {/* Actions */}
+                            <td className="py-3.5 px-4 text-right">
+                              <button
+                                onClick={() => setSelectedStudentId(r.student_id)}
+                                className="px-2.5 py-1 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 font-semibold rounded-lg text-xs transition border border-slate-200 cursor-pointer"
+                              >
+                                Profile
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Student Profile Drawer */}
       <StudentProfileDrawer

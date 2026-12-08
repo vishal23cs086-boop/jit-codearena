@@ -3,6 +3,7 @@
 // Turso LibSQL integrated data layer with local fallback
 // ==============================================================================
 
+import { normalizeMemoryLimitKb } from '@/lib/execution/languages';
 import {
   StudentProfile,
   Test,
@@ -111,7 +112,7 @@ export async function fetchQuestions(): Promise<Question[]> {
           starter_code: q.initial_code || 'def solution():\n    pass\n',
           marks: q.marks || 25,
           time_limit_ms: q.time_limit || 2000,
-          memory_limit_kb: q.memory_limit || 128000,
+          memory_limit_kb: normalizeMemoryLimitKb(q.memory_limit, 131072),
           is_active: true,
           test_cases: typeof q.test_cases === 'string' ? JSON.parse(q.test_cases) : (q.test_cases || []),
         }));
@@ -180,24 +181,33 @@ export async function fetchTests(): Promise<Test[]> {
       }
       const data = await res.json();
       if (data.success && Array.isArray(data.assessments)) {
-        return data.assessments.map((t: any) => ({
-          id: t.id,
-          title: t.title,
-          description: t.description || '',
-          year: Number(t.year || 2),
-          question_count: Number(t.question_count || 0),
-          duration_minutes: Number(t.duration || t.duration_minutes || 60),
-          total_marks: Number(t.total_marks || 100),
-          passing_marks: Number(t.passing_marks || 40),
-          eligible_years: t.year ? [Number(t.year)] : [1, 2, 3, 4],
-          eligible_departments: ['CSE', 'AI&DS', 'ECE', 'MECH', 'CIVIL', 'CSBS'],
-          start_time: t.start_time || '',
-          end_time: t.end_time || '',
-          status: t.status === 'live' || t.status === 'active' || t.status === 'published' ? 'active' : t.status === 'completed' || t.status === 'closed' ? 'ended' : 'published',
-          calculated_status: t.calculated_status,
-          created_at: t.created_at,
-          questions: [],
-        }));
+        return data.assessments.map((t: any) => {
+          const dept = String(t.department || 'ALL').toUpperCase();
+          return {
+            id: t.id,
+            title: t.title,
+            description: t.description || '',
+            year: Number(t.year || 2),
+            department: dept,
+            question_bank: t.question_bank || 'default',
+            test_type: t.test_type || 'coding',
+            question_count: Number(t.question_count || 0),
+            duration_minutes: Number(t.duration || t.duration_minutes || 60),
+            total_marks: Number(t.total_marks || 100),
+            passing_marks: Number(t.passing_marks || 40),
+            eligible_years: t.year ? [Number(t.year)] : [1, 2, 3, 4],
+            eligible_departments:
+              dept === 'ALL' || dept === 'ALL DEPARTMENTS'
+                ? ['CSE', 'AI&DS', 'CSBS']
+                : [dept],
+            start_time: t.start_time || '',
+            end_time: t.end_time || '',
+            status: t.status === 'live' || t.status === 'active' || t.status === 'published' ? 'active' : t.status === 'completed' || t.status === 'closed' ? 'ended' : 'published',
+            calculated_status: t.calculated_status,
+            created_at: t.created_at,
+            questions: [],
+          };
+        });
       }
     }
   } catch (err) {
@@ -217,17 +227,24 @@ export async function fetchTestById(id: string): Promise<Test | null> {
       const data = await res.json();
       if (data.success && data.assessment) {
         const t = data.assessment;
+        const dept = String(t.department || 'ALL').toUpperCase();
         return {
           id: t.id,
           title: t.title,
           description: t.description || '',
           year: Number(t.year || 2),
+          department: dept,
+          question_bank: t.question_bank || 'default',
+          test_type: t.test_type || 'coding',
           question_count: Number(t.question_count || 0),
           duration_minutes: Number(t.duration || t.duration_minutes || 60),
           total_marks: Number(t.total_marks || 100),
           passing_marks: Number(t.passing_marks || 40),
           eligible_years: t.year ? [Number(t.year)] : [1, 2, 3, 4],
-          eligible_departments: ['CSE', 'AI&DS', 'ECE', 'MECH', 'CIVIL', 'CSBS'],
+          eligible_departments:
+            dept === 'ALL' || dept === 'ALL DEPARTMENTS'
+              ? ['CSE', 'AI&DS', 'CSBS']
+              : [dept],
           start_time: t.start_time || '',
           end_time: t.end_time || '',
           status: t.status === 'live' || t.status === 'active' || t.status === 'published' ? 'active' : t.status === 'completed' || t.status === 'closed' ? 'ended' : 'published',
@@ -252,7 +269,7 @@ export async function fetchTestById(id: string): Promise<Test | null> {
               starter_code: q.initial_code || 'def solution():\n    pass\n',
               marks: q.marks || 25,
               time_limit_ms: q.time_limit || 2000,
-              memory_limit_kb: q.memory_limit || 128000,
+              memory_limit_kb: normalizeMemoryLimitKb(q.memory_limit, 131072),
               is_active: true,
               test_cases: q.test_cases || [],
             },

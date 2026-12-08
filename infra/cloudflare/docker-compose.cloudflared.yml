@@ -1,0 +1,18 @@
+# ==============================================================================
+# Code Arena - Optional Dockerized cloudflared Service Template
+# ==============================================================================
+# Uses network_mode: host so cloudflared reaches Judge0 on 127.0.0.1:2358 without
+# exposing Judge0 on public/LAN interfaces. Only outbound HTTPS (443/TCP) and
+# optionally QUIC (7844/UDP) to Cloudflare Edge are required.
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: codearena-cloudflared
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:?Set TUNNEL_TOKEN in infra/cloudflare/.env}
+    mem_limit: 256m
+    pids_limit: 128

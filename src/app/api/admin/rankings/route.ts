@@ -7,13 +7,15 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const testId = searchParams.get('testId') || undefined;
     const yearStr = searchParams.get('year');
-    const year = yearStr && !isNaN(Number(yearStr)) ? Number(yearStr) : undefined;
+    const year = yearStr && yearStr !== 'all' && !isNaN(Number(yearStr)) ? Number(yearStr) : undefined;
+    const department = searchParams.get('department') || undefined;
     const search = searchParams.get('search') || undefined;
     const status = searchParams.get('status') || undefined;
 
     const rankings = await getAssessmentRankingsFromDb({
       testId,
       year,
+      department,
       search,
       status,
     });

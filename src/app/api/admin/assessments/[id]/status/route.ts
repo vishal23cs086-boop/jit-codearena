@@ -10,7 +10,7 @@ export async function POST(
     const body = await req.json();
     const { status } = body;
 
-    const allowed = ['draft', 'scheduled', 'live', 'completed', 'closed', 'archived', 'unarchive'];
+    const allowed = ['draft', 'scheduled', 'published', 'live', 'completed', 'closed', 'archived', 'unarchive'];
     if (!status || !allowed.includes(status.toLowerCase())) {
       return NextResponse.json(
         { success: false, error: `Invalid status. Allowed values: ${allowed.join(', ')}` },

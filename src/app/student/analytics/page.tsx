@@ -16,6 +16,7 @@ import { useAuth } from '@/context/AuthContext';
 import { fetchMyAttempts } from '@/lib/db';
 import { TestAttempt } from '@/types';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { formatScore, roundScore } from '@/lib/utils';
 import {
   TrendingUp,
   Award,
@@ -93,7 +94,7 @@ export default function StudentAnalyticsPage() {
     .reverse()
     .map((a, idx) => ({
       test: a.tests?.title ? (a.tests.title.length > 20 ? a.tests.title.slice(0, 18) + '...' : a.tests.title) : `Test ${idx + 1}`,
-      score: a.score || 0,
+      score: roundScore(a.score || 0),
       percentage: a.percentage || 0,
     }));
 
@@ -140,7 +141,7 @@ export default function StudentAnalyticsPage() {
           <span className="text-xs text-slate-500 uppercase tracking-wider font-semibold block mb-1">
             Highest Score
           </span>
-          <div className="text-2xl font-bold text-amber-600">{bestScore.toFixed(1)}</div>
+          <div className="text-2xl font-bold text-amber-600">{formatScore(bestScore)}</div>
           <span className="text-[11px] text-slate-400">Personal best result</span>
         </div>
       </div>

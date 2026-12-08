@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getTursoClient, initTursoDb } from '@/lib/turso';
-import { MAX_PROCTORING_VIOLATIONS } from '@/lib/utils';
+import { MAX_PROCTORING_VIOLATIONS, normalizeDepartment, normalizeTestType, roundScore } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
 
     // 1. Available Tests
     const testsRes = await client.execute(`
-      SELECT id, title, year, duration, total_marks, passing_marks, status 
+      SELECT id, title, year, department, test_type, question_bank, duration, total_marks, passing_marks, status 
       FROM tests 
       WHERE (is_archived = 0 OR is_archived IS NULL)
       ORDER BY year ASC, title ASC
@@ -32,6 +32,9 @@ export async function GET(req: NextRequest) {
       id: String(t.id),
       title: String(t.title),
       year: Number(t.year || 2),
+      department: normalizeDepartment(t.department || 'ALL'),
+      test_type: normalizeTestType(t.test_type || 'coding'),
+      question_bank: t.question_bank ? String(t.question_bank) : 'default',
       duration: Number(t.duration || 60),
       total_marks: Number(t.total_marks || 100),
       passing_marks: Number(t.passing_marks || 40),
@@ -54,8 +57,10 @@ export async function GET(req: NextRequest) {
     `);
 
     const matrix = {
+      year1: { cse: 0, csbs: 0, aids: 0, total: 0 },
       year2: { cse: 0, csbs: 0, aids: 0, total: 0 },
       year3: { cse: 0, csbs: 0, aids: 0, total: 0 },
+      year4: { cse: 0, csbs: 0, aids: 0, total: 0 },
       total: { cse: 0, csbs: 0, aids: 0, total: 0 },
     };
 
@@ -63,30 +68,42 @@ export async function GET(req: NextRequest) {
       const yr = Number(r.year);
       const dept = String(r.dept);
       const cnt = Number(r.count || 0);
-
-      if (yr === 2) {
-        if (dept === 'CSE') matrix.year2.cse = cnt;
-        else if (dept === 'CSBS') matrix.year2.csbs = cnt;
-        else if (dept === 'AI&DS') matrix.year2.aids = cnt;
-        matrix.year2.total += cnt;
-      } else if (yr === 3) {
-        if (dept === 'CSE') matrix.year3.cse = cnt;
-        else if (dept === 'CSBS') matrix.year3.csbs = cnt;
-        else if (dept === 'AI&DS') matrix.year3.aids = cnt;
-        matrix.year3.total += cnt;
+      const key = yr === 1 ? 'year1' : yr === 2 ? 'year2' : yr === 3 ? 'year3' : yr === 4 ? 'year4' : null;
+      if (key) {
+        if (dept === 'CSE') matrix[key].cse = cnt;
+        else if (dept === 'CSBS') matrix[key].csbs = cnt;
+        else if (dept === 'AI&DS') matrix[key].aids = cnt;
+        matrix[key].total += cnt;
       }
     }
 
-    matrix.total.cse = matrix.year2.cse + matrix.year3.cse;
-    matrix.total.csbs = matrix.year2.csbs + matrix.year3.csbs;
-    matrix.total.aids = matrix.year2.aids + matrix.year3.aids;
-    matrix.total.total = matrix.year2.total + matrix.year3.total;
+    matrix.total.cse = matrix.year1.cse + matrix.year2.cse + matrix.year3.cse + matrix.year4.cse;
+    matrix.total.csbs = matrix.year1.csbs + matrix.year2.csbs + matrix.year3.csbs + matrix.year4.csbs;
+    matrix.total.aids = matrix.year1.aids + matrix.year2.aids + matrix.year3.aids + matrix.year4.aids;
+    matrix.total.total = matrix.year1.total + matrix.year2.total + matrix.year3.total + matrix.year4.total;
 
     // 3. Query All Active Students with Assessment Attempts
     let studentsSql = '';
     const sqlArgs: any[] = [];
 
     if (assessmentParam !== 'all') {
+      const selectedTest = tests.find((t) => t.id === assessmentParam);
+      let extraEligibilityClause = '';
+      const extraArgs: any[] = [];
+      if (selectedTest) {
+        const deptCond =
+          selectedTest.department === 'ALL'
+            ? '1=1'
+            : selectedTest.department === 'AI&DS'
+            ? "UPPER(TRIM(s.department)) IN ('AI&DS', 'AIDS')"
+            : 'UPPER(TRIM(s.department)) = ?';
+        if (selectedTest.department !== 'ALL' && selectedTest.department !== 'AI&DS') {
+          extraArgs.push(selectedTest.department);
+        }
+        extraEligibilityClause = ` AND ((s.year = ? AND ${deptCond}) OR ta.id IS NOT NULL)`;
+        extraArgs.unshift(selectedTest.year);
+      }
+
       studentsSql = `
         SELECT 
           s.id as student_id,
@@ -118,12 +135,12 @@ export async function GET(req: NextRequest) {
           t.total_marks as test_total_marks,
           t.duration as test_duration
         FROM students s
-        LEFT JOIN test_attempts ta ON ta.student_id = s.id AND ta.test_id = ?
+        LEFT JOIN test_attempts ta ON ta.student_id = s.id AND ta.test_id = ? AND ta.status != 'reset'
         LEFT JOIN tests t ON t.id = ?
-        WHERE ${activeCondition}
+        WHERE ${activeCondition}${extraEligibilityClause}
         ORDER BY s.register_number ASC
       `;
-      sqlArgs.push(assessmentParam, assessmentParam);
+      sqlArgs.push(assessmentParam, assessmentParam, ...extraArgs);
     } else {
       studentsSql = `
         SELECT 
@@ -161,8 +178,9 @@ export async function GET(req: NextRequest) {
           INNER JOIN (
             SELECT student_id, MAX(created_at) as max_c
             FROM test_attempts
+            WHERE status != 'reset'
             GROUP BY student_id
-          ) l ON ta.student_id = l.student_id AND ta.created_at = l.max_c
+          ) l ON ta.student_id = l.student_id AND ta.created_at = l.max_c AND ta.status != 'reset'
         ) ta ON ta.student_id = s.id
         LEFT JOIN tests t ON ta.test_id = t.id
         WHERE ${activeCondition}
@@ -226,7 +244,7 @@ export async function GET(req: NextRequest) {
       }
 
       // Score and percentage
-      const score = hasAttempt && r.score !== null && r.score !== undefined ? Number(r.score) : null;
+      const score = hasAttempt && r.score !== null && r.score !== undefined ? roundScore(r.score) : null;
       let percentage: number | null = null;
       if (score !== null && totalMarks > 0) {
         percentage = r.percentage !== null && r.percentage !== undefined && Number(r.percentage) > 0
@@ -276,8 +294,10 @@ export async function GET(req: NextRequest) {
     const computeDeptSummary = (deptName: string) => {
       const deptRows = allRows.filter((r) => r.department === deptName);
       const totalStudents = deptRows.length;
+      const year1Students = deptRows.filter((r) => r.year === 1).length;
       const year2Students = deptRows.filter((r) => r.year === 2).length;
       const year3Students = deptRows.filter((r) => r.year === 3).length;
+      const year4Students = deptRows.filter((r) => r.year === 4).length;
       const completedRows = deptRows.filter((r) => r.status === 'COMPLETED');
       const inProgressRows = deptRows.filter((r) => r.status === 'IN PROGRESS');
       const notStartedRows = deptRows.filter((r) => r.status === 'NOT STARTED');
@@ -288,14 +308,16 @@ export async function GET(req: NextRequest) {
       const totalPct = completedRows.reduce((sum, r) => sum + (r.percentage || 0), 0);
       const totalViolations = deptRows.reduce((sum, r) => sum + r.violations, 0);
 
-      const averageScore = completedCount > 0 ? Math.round((totalScore / completedCount) * 10) / 10 : 0;
+      const averageScore = completedCount > 0 ? roundScore(totalScore / completedCount) : 0;
       const averagePercentage = completedCount > 0 ? Math.round((totalPct / completedCount) * 10) / 10 : 0;
 
       return {
         department: deptName,
         totalStudents,
+        year1Students,
         year2Students,
         year3Students,
+        year4Students,
         completed: completedCount,
         notStarted: notStartedRows.length,
         inProgress: inProgressRows.length,
@@ -330,7 +352,7 @@ export async function GET(req: NextRequest) {
       const totalPct = completedRows.reduce((sum, r) => sum + (r.percentage || 0), 0);
       const totalViolations = yearRows.reduce((sum, r) => sum + r.violations, 0);
 
-      const averageScore = completedCount > 0 ? Math.round((totalScore / completedCount) * 10) / 10 : 0;
+      const averageScore = completedCount > 0 ? roundScore(totalScore / completedCount) : 0;
       const averagePercentage = completedCount > 0 ? Math.round((totalPct / completedCount) * 10) / 10 : 0;
 
       return {
@@ -350,8 +372,10 @@ export async function GET(req: NextRequest) {
     };
 
     const yearSummaries = {
+      year1: computeYearSummary(1),
       year2: computeYearSummary(2),
       year3: computeYearSummary(3),
+      year4: computeYearSummary(4),
     };
 
     // 7. Filter All Rows by Active Parameters
@@ -431,7 +455,7 @@ export async function GET(req: NextRequest) {
     const totalFilteredViolations = filteredRows.reduce((sum, r) => sum + r.violations, 0);
 
     const averageFilteredScore =
-      completedFilteredCount > 0 ? Math.round((totalFilteredScore / completedFilteredCount) * 10) / 10 : 0;
+      completedFilteredCount > 0 ? roundScore(totalFilteredScore / completedFilteredCount) : 0;
     const averageFilteredPercentage =
       completedFilteredCount > 0 ? Math.round((totalFilteredPct / completedFilteredCount) * 10) / 10 : 0;
 
@@ -440,8 +464,8 @@ export async function GET(req: NextRequest) {
     let avgTimeSeconds = 0;
 
     if (completedFilteredCount > 0) {
-      highestScore = Math.max(...completedFiltered.map((r) => r.score || 0));
-      lowestScore = Math.min(...completedFiltered.map((r) => r.score || 0));
+      highestScore = roundScore(Math.max(...completedFiltered.map((r) => r.score || 0)));
+      lowestScore = roundScore(Math.min(...completedFiltered.map((r) => r.score || 0)));
       const totalTime = completedFiltered.reduce((sum, r) => sum + r.time_taken_seconds, 0);
       avgTimeSeconds = Math.round(totalTime / completedFilteredCount);
     }

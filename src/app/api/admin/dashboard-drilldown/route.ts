@@ -8,8 +8,11 @@ export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const category = searchParams.get('category') || 'students';
+    const department = searchParams.get('department') || undefined;
+    const yearStr = searchParams.get('year');
+    const year = yearStr && yearStr !== 'all' && !isNaN(Number(yearStr)) ? Number(yearStr) : undefined;
 
-    const records = await getDashboardDrilldownFromDb(category);
+    const records = await getDashboardDrilldownFromDb(category, { department, year });
 
     return NextResponse.json({
       success: true,

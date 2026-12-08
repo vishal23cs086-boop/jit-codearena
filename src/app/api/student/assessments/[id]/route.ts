@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifySessionToken } from '@/lib/session';
-import { getAssessmentWithQuestions, getTursoClient, validateStudentAccountAndSession } from '@/lib/turso';
-import { ordinalYear } from '@/lib/utils';
+import {
+  checkStudentEligibilityForTest,
+  getAssessmentWithQuestions,
+  getTursoClient,
+  validateStudentAccountAndSession,
+} from '@/lib/turso';
 
 export async function GET(
   req: NextRequest,
@@ -45,32 +49,25 @@ export async function GET(
     }
 
     const student = validation.student;
-    const studentYear = Number(student.year || 2);
 
     const test = await getAssessmentWithQuestions(id);
-    if (!test || test.is_archived || test.status === 'draft') {
-      return NextResponse.json(
-        { success: false, error: 'Assessment not found or not available.' },
-        { status: 404 }
-      );
-    }
-
-    if (test.year !== studentYear) {
+    const eligibility = checkStudentEligibilityForTest(student, test);
+    if (!eligibility.eligible || !test) {
       return NextResponse.json(
         {
           success: false,
-          error: `This assessment is configured strictly for ${ordinalYear(test.year)} Year candidates only.`,
+          error: eligibility.reason || 'Assessment not found or not available.',
         },
-        { status: 403 }
+        { status: eligibility.statusCode || 403 }
       );
     }
 
-    // Check student's attempt
+    // Check student's attempt (excluding reset attempts)
     const client = getTursoClient();
     const attRes = await client.execute({
       sql: `SELECT id, status, score, max_score, start_time, end_time
             FROM test_attempts
-            WHERE student_id = ? AND test_id = ?
+            WHERE student_id = ? AND test_id = ? AND status != 'reset'
             ORDER BY start_time DESC LIMIT 1`,
       args: [student.id, id],
     });
@@ -117,6 +114,10 @@ export async function GET(
         assessment_code: test.code,
         instructions: test.instructions,
         year: test.year,
+        department: test.department,
+        department_label: test.department_label,
+        question_bank: test.question_bank,
+        test_type: test.test_type,
         duration: test.duration,
         duration_minutes: test.duration_minutes,
         duration_seconds: test.duration_seconds,

@@ -62,9 +62,10 @@ export async function GET(
     });
   } catch (error: any) {
     console.error('Student assessment result fetch error:', error);
+    const status = error?.status && typeof error.status === 'number' ? error.status : 500;
     return NextResponse.json(
       { success: false, error: error?.message || 'Failed to fetch assessment result.' },
-      { status: 500 }
+      { status }
     );
   }
 }

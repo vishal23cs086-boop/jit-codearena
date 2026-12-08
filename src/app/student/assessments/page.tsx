@@ -15,7 +15,13 @@ import {
   Layers,
   Sparkles,
 } from 'lucide-react';
-import { ordinalYear, yearBadgeClasses } from '@/lib/utils';
+import {
+  ordinalYear,
+  yearBadgeClasses,
+  formatDepartmentLabel,
+  departmentBadgeClasses,
+  formatTestTypeLabel,
+} from '@/lib/utils';
 
 interface StudentAssessmentItem {
   id: string;
@@ -25,6 +31,9 @@ interface StudentAssessmentItem {
   assessment_code: string;
   instructions: string;
   year: number;
+  department?: string;
+  test_type?: string;
+  question_bank?: string;
   duration: number;
   duration_minutes: number;
   total_marks: number;
@@ -138,15 +147,27 @@ export default function StudentAssessmentsPage() {
                 className="glass-card-hover rounded-3xl p-6 sm:p-7 flex flex-col justify-between space-y-4 shadow-sm border border-slate-200/90"
               >
                 <div>
-                  <div className="flex items-center justify-between gap-3 mb-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
                     {getStatusBadge(status)}
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${
-                        yearBadgeClasses(test.year).badge
-                      }`}
-                    >
-                      {ordinalYear(test.year)} Year Assessment
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${
+                          yearBadgeClasses(test.year).badge
+                        }`}
+                      >
+                        {ordinalYear(test.year)} Year
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${departmentBadgeClasses(
+                          test.department
+                        )}`}
+                      >
+                        {formatDepartmentLabel(test.department)}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full font-bold text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        {formatTestTypeLabel(test.test_type)}
+                      </span>
+                    </div>
                   </div>
 
                   <h3 className="text-lg font-bold text-slate-900 mb-1">{test.title}</h3>
@@ -189,7 +210,9 @@ export default function StudentAssessmentsPage() {
 
                 <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
                   <div className="text-[11px] text-slate-500">
-                    <span className="text-emerald-600 font-medium">✓ Eligible Candidate ({ordinalYear(user?.year)} Year)</span>
+                    <span className="text-emerald-600 font-medium">
+                      ✓ Eligible ({user?.department || 'Student'} • {ordinalYear(user?.year)} Year)
+                    </span>
                   </div>
 
                   {status === 'Completed' ? (

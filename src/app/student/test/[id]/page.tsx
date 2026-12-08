@@ -9,11 +9,20 @@ import { useExamGuard } from '@/hooks/useExamGuard';
 import { ExamGuardModal } from '@/components/exam/ExamGuard';
 import { QuestionPanel } from '@/components/exam/QuestionPanel';
 import { PythonMonacoEditor } from '@/components/editor/PythonMonacoEditor';
-import { ConsolePanel } from '@/components/exam/ConsolePanel';
+import { ConsolePanel, type ConsoleRunResult } from '@/components/exam/ConsolePanel';
 import { TimerBadge } from '@/components/exam/TimerBadge';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { preloadBrowserPython, runInBrowser } from '@/lib/browserPython';
 import { McqAssessmentView } from '@/components/exam/McqAssessmentView';
+import type { ExecutionProviderId, SupportedLanguage } from '@/lib/execution/types';
+import {
+  computeRemainingSecondsFromEndsAt,
+  getCodeForQuestionLanguage,
+  getStarterCodeForLanguage,
+  hydrateQuestionCodeState,
+  resolveActiveLanguageForQuestion,
+  type SavedLanguageMeta,
+} from '@/lib/execution/clientState';
 import {
   Code2,
   ChevronLeft,
@@ -46,12 +55,27 @@ export default function CodingTestPage() {
   const [isExistingAttempt, setIsExistingAttempt] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<{ status: number; text: string } | null>(null);
 
-  // Map of student's current code per questionId
-  const [studentCodeMap, setStudentCodeMap] = useState<Record<string, string>>({});
+  // Map of student's current code per questionId and languageKey
+  const [codeByQuestionAndLanguage, setCodeByQuestionAndLanguage] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [selectedLanguageByQuestion, setSelectedLanguageByQuestion] = useState<
+    Record<string, number>
+  >({});
+  const [savedLanguageMetaByQuestion, setSavedLanguageMetaByQuestion] = useState<
+    Record<string, SavedLanguageMeta>
+  >({});
+
+  // Verified languages & safe provider mode from backend (/api/code/languages)
+  const [languages, setLanguages] = useState<SupportedLanguage[]>([]);
+  const [executionProvider, setExecutionProvider] = useState<ExecutionProviderId | null>(null);
+  const [languagesLoading, setLanguagesLoading] = useState<boolean>(false);
+  const [languagesUnavailable, setLanguagesUnavailable] = useState<boolean>(false);
 
   // Track status of questions: solved, attempted, unattempted
   const [questionScores, setQuestionScores] = useState<Record<string, number>>({});
   const [solvedQuestions, setSolvedQuestions] = useState<Record<string, boolean>>({});
+  const [mcqAnswers, setMcqAnswers] = useState<Record<string, string>>({});
 
   // Auto-save state
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
@@ -61,25 +85,69 @@ export default function CodingTestPage() {
   // Execution states
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [lastRunResult, setLastRunResult] = useState<{
-    status?: string;
-    passedCases?: number;
-    totalCases?: number;
-    stdout?: string;
-    stderr?: string;
-    timeMs?: number;
-    memoryKb?: number;
-    caseResults?: TestCaseResult[];
-    isSubmission?: boolean;
-    score?: number;
-  } | null>(null);
+  const [lastRunResult, setLastRunResult] = useState<ConsoleRunResult | null>(null);
 
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [remainingTimerSeconds, setRemainingTimerSeconds] = useState<number | null>(null);
 
-  // Start downloading in-browser Python right away so "Run" is instant later
+  const mountedRef = useRef(true);
+  const inFlightActionRef = useRef(false);
+  const autoSubmitTriggeredRef = useRef(false);
+  const lastActionRef = useRef<{ type: 'run'; customInput?: string } | { type: 'submit' } | null>(null);
+
   useEffect(() => {
-    preloadBrowserPython();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
+
+  const loadSupportedLanguages = useCallback(async () => {
+    if (!user) return;
+    setLanguagesLoading(true);
+    try {
+      const res = await fetch('/api/code/languages');
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
+
+      if (typeof data.provider === 'string') {
+        setExecutionProvider(data.provider as ExecutionProviderId);
+      }
+
+      if (res.ok && data.success && Array.isArray(data.languages) && data.languages.length > 0) {
+        setLanguages(data.languages);
+        setLanguagesUnavailable(false);
+        // Only preload in-browser Pyodide when legacy Python-only provider is active
+        if (data.provider === 'legacy_runner') {
+          preloadBrowserPython();
+        }
+      } else {
+        setLanguages([]);
+        setLanguagesUnavailable(true);
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      setLanguages([]);
+      setLanguagesUnavailable(true);
+    } finally {
+      if (mountedRef.current) {
+        setLanguagesLoading(false);
+      }
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!authLoading && user && test && test.test_type !== 'mcq') {
+      let cancelled = false;
+      Promise.resolve().then(() => {
+        if (!cancelled) void loadSupportedLanguages();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [authLoading, user, test, loadSupportedLanguages]);
 
   // Load Test and its Questions from Database via secure Server-Side Year-Based Start Attempt API
   useEffect(() => {
@@ -120,30 +188,35 @@ export default function CodingTestPage() {
 
         setAttemptId(data.attempt.id);
         setEndsAt(data.attempt.ends_at || '');
+        setRemainingTimerSeconds(
+          computeRemainingSecondsFromEndsAt(
+            data.attempt.ends_at,
+            data.test?.duration_minutes || 60
+          )
+        );
         setInitialAnswers(data.attempt?.answers || {});
         setIsExistingAttempt(Boolean(data.isExisting));
         setTest(data.test);
         setQuestions(data.questions || []);
 
-        // Initialize code map:
-        // Priority 1: Student's own autosaved code for this attempt & question (if existing attempt)
-        // Priority 2: Question's legitimate intentionally configured starter code (if any)
-        // Priority 3: Clean empty editor (NO random/boilerplate/demo code!)
-        const savedAnswers = (data.attempt?.answers && typeof data.attempt.answers === 'object') ? data.attempt.answers : {};
-        const initialMap: Record<string, string> = {};
-        (data.questions || []).forEach((q: Question) => {
-          const studentSaved = savedAnswers[q.id];
-          if (studentSaved && typeof studentSaved.code === 'string') {
-            initialMap[q.id] = studentSaved.code;
-          } else if (typeof studentSaved === 'string') {
-            initialMap[q.id] = studentSaved;
-          } else if (q.starter_code && q.starter_code.trim()) {
-            initialMap[q.id] = q.starter_code;
-          } else {
-            initialMap[q.id] = '';
+        // Hydrate per-question, per-language code map (backward compatible with legacy Python saves)
+        const hydrated = hydrateQuestionCodeState(data.questions || [], data.attempt?.answers);
+        setCodeByQuestionAndLanguage(hydrated.codeByQuestionAndLanguage);
+        setSavedLanguageMetaByQuestion(hydrated.savedLanguageMetaByQuestion);
+
+        // Hydrate any saved MCQ answers (used when test_type === 'both')
+        const rawAnswers = data.attempt?.answers || {};
+        const hydratedMcqs: Record<string, string> = {};
+        if (rawAnswers && typeof rawAnswers === 'object') {
+          for (const [qId, val] of Object.entries(rawAnswers)) {
+            if (val && typeof val === 'object' && typeof (val as any).selected_option === 'string') {
+              hydratedMcqs[qId] = String((val as any).selected_option).toUpperCase().trim();
+            } else if (typeof val === 'string' && ['A', 'B', 'C', 'D'].includes(val.toUpperCase().trim())) {
+              hydratedMcqs[qId] = val.toUpperCase().trim();
+            }
           }
-        });
-        setStudentCodeMap(initialMap);
+        }
+        setMcqAnswers(hydratedMcqs);
       } catch (err) {
         console.error('Failed to load assessment data:', err);
         setErrorMessage({
@@ -158,6 +231,21 @@ export default function CodingTestPage() {
   }, [testId, user, authLoading]);
 
   const currentQuestion = questions[currentQIndex] || null;
+  const activeLanguage = currentQuestion
+    ? resolveActiveLanguageForQuestion(
+        currentQuestion.id,
+        languages,
+        selectedLanguageByQuestion,
+        savedLanguageMetaByQuestion
+      )
+    : null;
+  const activeLanguageKey = activeLanguage?.key || savedLanguageMetaByQuestion[currentQuestion?.id || '']?.languageKey || 'python';
+  const currentCode = getCodeForQuestionLanguage(
+    currentQuestion,
+    activeLanguage,
+    codeByQuestionAndLanguage
+  );
+  const currentStarterCode = getStarterCodeForLanguage(currentQuestion, activeLanguage);
 
   // Anti-cheating guard integration
   const examGuard = useExamGuard({
@@ -165,6 +253,40 @@ export default function CodingTestPage() {
     studentId: user?.id || 'candidate',
     attemptId: attemptId || `att-${testId}`,
   });
+
+  const handleSelectMcqOption = useCallback(
+    async (qId: string, optionKey: 'A' | 'B' | 'C' | 'D') => {
+      if (!attemptId) return;
+      const nextOption = mcqAnswers[qId] === optionKey ? null : optionKey;
+      setMcqAnswers((prev) => {
+        const copy = { ...prev };
+        if (nextOption) copy[qId] = nextOption;
+        else delete copy[qId];
+        return copy;
+      });
+      setSaveStatus('saving');
+      try {
+        const res = await fetch(`/api/student/mcq/${testId}/answer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            attemptId,
+            questionId: qId,
+            selectedOption: nextOption,
+          }),
+        });
+        if (res.ok) {
+          setSaveStatus('saved');
+          setLastSavedTimestamp(Date.now());
+        } else {
+          setSaveStatus('unsaved');
+        }
+      } catch {
+        setSaveStatus('unsaved');
+      }
+    },
+    [attemptId, mcqAnswers, testId]
+  );
 
   // Relative autosave time label updater
   useEffect(() => {
@@ -184,9 +306,14 @@ export default function CodingTestPage() {
     return () => clearInterval(timer);
   }, [lastSavedTimestamp, saveStatus]);
 
-  // Helper to persist draft code to server
+  // Helper to persist draft code and selected language to server
   const saveCodeToServer = useCallback(
-    async (qId: string, codeToSave: string) => {
+    async (
+      qId: string,
+      codeToSave: string,
+      lang?: SupportedLanguage | null,
+      codeByLang?: Record<string, string>
+    ) => {
       setSaveStatus('saving');
       try {
         await fetch('/api/exam/save-code', {
@@ -197,6 +324,9 @@ export default function CodingTestPage() {
             questionId: qId,
             studentId: user?.id || 'candidate',
             code: codeToSave,
+            languageId: lang?.id ?? savedLanguageMetaByQuestion[qId]?.languageId ?? undefined,
+            languageKey: lang?.key ?? savedLanguageMetaByQuestion[qId]?.languageKey ?? 'python',
+            codeByLanguage: codeByLang || codeByQuestionAndLanguage[qId] || undefined,
           }),
         });
         setSaveStatus('saved');
@@ -205,33 +335,76 @@ export default function CodingTestPage() {
         setSaveStatus('saved');
       }
     },
-    [attemptId, testId, user?.id]
+    [attemptId, testId, user, codeByQuestionAndLanguage, savedLanguageMetaByQuestion]
   );
 
   // Periodic Auto-save every 20 seconds
   useEffect(() => {
     const interval = setInterval(() => {
-      if (currentQuestion && studentCodeMap[currentQuestion.id]) {
-        saveCodeToServer(currentQuestion.id, studentCodeMap[currentQuestion.id]);
+      if (!currentQuestion) return;
+      const qMap = codeByQuestionAndLanguage[currentQuestion.id] || {};
+      const hasContent = currentCode.length > 0 || Object.keys(qMap).length > 0;
+      if (hasContent) {
+        saveCodeToServer(currentQuestion.id, currentCode, activeLanguage, qMap);
       }
     }, 20000);
     return () => clearInterval(interval);
-  }, [currentQuestion, studentCodeMap, saveCodeToServer]);
+  }, [currentQuestion, currentCode, activeLanguage, codeByQuestionAndLanguage, saveCodeToServer]);
 
-  // Code editor change
+  // Code editor change (scoped to active question + active language)
   const handleCodeChange = (newCode: string) => {
     if (!currentQuestion) return;
-    setStudentCodeMap((prev) => ({
+    setCodeByQuestionAndLanguage((prev) => ({
       ...prev,
-      [currentQuestion.id]: newCode,
+      [currentQuestion.id]: {
+        ...(prev[currentQuestion.id] || {}),
+        [activeLanguageKey]: newCode,
+      },
     }));
     setSaveStatus('unsaved');
   };
 
+  // Switch programming language without losing previously written code
+  const handleSelectLanguage = (nextLang: SupportedLanguage) => {
+    if (!currentQuestion || isRunning || isSubmitting) return;
+    const qId = currentQuestion.id;
+    const existingQMap = codeByQuestionAndLanguage[qId] || {};
+    const preservedCurrent =
+      existingQMap[activeLanguageKey] !== undefined ? existingQMap[activeLanguageKey] : currentCode;
+    const nextCode =
+      existingQMap[nextLang.key] !== undefined
+        ? existingQMap[nextLang.key]
+        : getStarterCodeForLanguage(currentQuestion, nextLang);
+
+    const updatedQMap: Record<string, string> = {
+      ...existingQMap,
+      [activeLanguageKey]: preservedCurrent,
+      [nextLang.key]: nextCode,
+    };
+
+    setCodeByQuestionAndLanguage((prev) => ({
+      ...prev,
+      [qId]: updatedQMap,
+    }));
+    setSelectedLanguageByQuestion((prev) => ({
+      ...prev,
+      [qId]: nextLang.id,
+    }));
+    setSavedLanguageMetaByQuestion((prev) => ({
+      ...prev,
+      [qId]: { languageId: nextLang.id, languageKey: nextLang.key },
+    }));
+    setLastRunResult(null);
+    saveCodeToServer(qId, nextCode, nextLang, updatedQMap);
+  };
+
   // Change question handler
   const handleSelectQuestion = (index: number) => {
-    if (currentQuestion && studentCodeMap[currentQuestion.id]) {
-      saveCodeToServer(currentQuestion.id, studentCodeMap[currentQuestion.id]);
+    if (currentQuestion) {
+      const qMap = codeByQuestionAndLanguage[currentQuestion.id] || {};
+      if (currentCode || Object.keys(qMap).length > 0) {
+        saveCodeToServer(currentQuestion.id, currentCode, activeLanguage, qMap);
+      }
     }
     setCurrentQIndex(index);
     setLastRunResult(null);
@@ -261,18 +434,78 @@ export default function CodingTestPage() {
     }
   };
 
-  // Run Code (runs on sample test cases or custom input)
+  // Poll opaque jobId via POST /api/code/status until completion or failure
+  const pollExecutionStatus = useCallback(
+    async (
+      jobId: string,
+      isSubmission: boolean
+    ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
+      const maxAttempts = 120; // ~90s at 750ms interval
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (!mountedRef.current) {
+          return { ok: false, status: 499, data: { error: 'Cancelled' } };
+        }
+        await new Promise((r) => setTimeout(r, 750));
+        if (!mountedRef.current) {
+          return { ok: false, status: 499, data: { error: 'Cancelled' } };
+        }
+
+        try {
+          const pollRes = await fetch('/api/code/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jobId }),
+          });
+          const pollData = await pollRes.json().catch(() => ({}));
+
+          if (pollRes.status === 202 || pollData.pending) {
+            setLastRunResult({
+              status: 'PENDING',
+              isPending: true,
+              isSubmission,
+              language: activeLanguageKey,
+            });
+            continue;
+          }
+
+          return { ok: pollRes.ok, status: pollRes.status, data: pollData };
+        } catch {
+          return {
+            ok: false,
+            status: 503,
+            data: {
+              isExecutionServiceError: true,
+              error: 'Network interruption while checking execution status. Your code is preserved. Please retry.',
+            },
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        status: 503,
+        data: {
+          isExecutionServiceError: true,
+          error: 'Execution is taking longer than expected. Your code is preserved. Please retry.',
+        },
+      };
+    },
+    [activeLanguageKey]
+  );
+
+  // Run Code (runs on public sample test cases or custom input)
   const handleRunCode = async (customInput?: string) => {
-    if (!currentQuestion) return;
+    if (!currentQuestion || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    lastActionRef.current = { type: 'run', customInput };
     setIsRunning(true);
-    const code = studentCodeMap[currentQuestion.id] || '';
+    const code = currentCode;
 
     try {
       const isCustom = customInput !== undefined;
 
-      // Custom input: run in the browser (no server load). Test-case runs include
-      // hidden cases, which never leave the server, so they always run there.
-      if (isCustom) {
+      // Preserve Pyodide custom-input execution ONLY when legacy Python-only provider is active
+      if (isCustom && executionProvider === 'legacy_runner' && activeLanguageKey === 'python') {
         const local = await runInBrowser(code, customInput, currentQuestion.time_limit_ms || 2000);
         if (local) {
           setLastRunResult({
@@ -281,13 +514,13 @@ export default function CodingTestPage() {
             stderr: local.stderr,
             timeMs: local.timeMs,
             isSubmission: false,
+            language: 'python',
           });
           return;
         }
-        // Browser Python unavailable (e.g. CDN blocked): fall through to the server
       }
 
-      const res = await fetch('/api/code/run', {
+      let res = await fetch('/api/code/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -297,131 +530,256 @@ export default function CodingTestPage() {
           timeLimitMs: currentQuestion.time_limit_ms,
           questionId: currentQuestion.id,
           attemptId: attemptId || undefined,
+          languageId: activeLanguage?.id,
+          language: activeLanguageKey,
         }),
       });
 
-      const data = await res.json();
+      let data: Record<string, unknown> = await res.json().catch(() => ({}));
+
+      if (res.status === 202 && data.pending && typeof data.jobId === 'string') {
+        setLastRunResult({
+          status: 'PENDING',
+          isPending: true,
+          isSubmission: false,
+          language: activeLanguageKey,
+        });
+        const polled = await pollExecutionStatus(data.jobId, false);
+        res = { ok: polled.ok, status: polled.status } as Response;
+        data = polled.data;
+      }
 
       if (!res.ok) {
+        const isServiceErr = res.status === 503 || Boolean(data.isExecutionServiceError);
         setLastRunResult({
-          status: res.status === 403 ? 'Access Denied (403)' : 'Execution Error',
-          stderr: data.error || 'Execution rejected by server.',
+          status:
+            res.status === 403
+              ? 'Access Denied (403)'
+              : isServiceErr
+              ? 'Service Unavailable'
+              : 'Execution Error',
+          stderr: typeof data.error === 'string' ? data.error : 'Execution rejected by server.',
+          isServiceError: isServiceErr,
           isSubmission: false,
+          language: activeLanguageKey,
         });
         return;
       }
 
       setLastRunResult({
-        status: data.status || 'Executed',
-        stdout: data.stdout || '',
-        stderr: data.stderr || '',
-        timeMs: data.timeMs || 45,
-        memoryKb: data.memoryKb || 3200,
-        passedCases: data.passedCases,
-        totalCases: data.totalCases,
-        caseResults: data.caseResults,
+        status: typeof data.status === 'string' ? data.status : 'Executed',
+        stdout: typeof data.stdout === 'string' ? data.stdout : '',
+        stderr: typeof data.stderr === 'string' ? data.stderr : '',
+        compile_output: typeof data.compile_output === 'string' ? data.compile_output : null,
+        timeMs: typeof data.timeMs === 'number' ? data.timeMs : undefined,
+        memoryKb: typeof data.memoryKb === 'number' ? data.memoryKb : undefined,
+        passedCases: typeof data.passedCases === 'number' ? data.passedCases : undefined,
+        totalCases: typeof data.totalCases === 'number' ? data.totalCases : undefined,
+        caseResults: Array.isArray(data.caseResults) ? (data.caseResults as TestCaseResult[]) : undefined,
         isSubmission: false,
+        language: typeof data.language === 'string' ? data.language : activeLanguageKey,
       });
     } catch {
       setLastRunResult({
-        status: 'Runtime Error',
-        stderr: 'Network or execution failure connecting to execution worker.',
+        status: 'Service Unavailable',
+        stderr: 'Network failure connecting to execution service. Your code is preserved. Please try again.',
+        isServiceError: true,
+        isSubmission: false,
       });
     } finally {
-      setIsRunning(false);
+      inFlightActionRef.current = false;
+      if (mountedRef.current) {
+        setIsRunning(false);
+      }
     }
   };
 
-  // Submit Code (evaluates against test cases on server and assigns score)
+  // Submit Code (evaluates against all public + hidden test cases on server and assigns score)
   const handleSubmitCode = async () => {
-    if (!currentQuestion) return;
+    if (!currentQuestion || inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    lastActionRef.current = { type: 'submit' };
     setIsSubmitting(true);
-    const code = studentCodeMap[currentQuestion.id] || '';
+    const code = currentCode;
 
     try {
-      const res = await fetch('/api/code/submit', {
+      let res = await fetch('/api/code/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           questionId: currentQuestion.id,
           code,
           attemptId: attemptId || `att-${testId}`,
-          studentId: user?.id || 'candidate',
-          attemptNumber: 1,
-          testCases: currentQuestion.test_cases || [],
-          timeLimitMs: currentQuestion.time_limit_ms,
-          marks: currentQuestion.marks,
+          languageId: activeLanguage?.id,
+          language: activeLanguageKey,
         }),
       });
 
-      const data = await res.json();
+      let data: Record<string, unknown> = await res.json().catch(() => ({}));
+
+      if (res.status === 202 && data.pending && typeof data.jobId === 'string') {
+        setLastRunResult({
+          status: 'PENDING',
+          isPending: true,
+          isSubmission: true,
+          language: activeLanguageKey,
+        });
+        const polled = await pollExecutionStatus(data.jobId, true);
+        res = { ok: polled.ok, status: polled.status } as Response;
+        data = polled.data;
+      }
 
       if (!res.ok || !data.success) {
+        const isServiceErr =
+          res.status === 503 || Boolean(data.isExecutionServiceError) || Boolean(data.isInfrastructureError);
+        const isDup = res.status === 409;
         setLastRunResult({
-          status: res.status === 403 ? 'Access Denied (403)' : 'Submission Error',
-          stderr: data.error || 'Submission rejected by server.',
+          status:
+            res.status === 403
+              ? 'Access Denied (403)'
+              : isDup
+              ? data.duplicateInProgress
+                ? 'Submission In Progress'
+                : 'Duplicate Submission'
+              : isServiceErr
+              ? 'Service Unavailable'
+              : 'Submission Error',
+          stderr: typeof data.error === 'string' ? data.error : 'Submission rejected by server.',
+          isServiceError: isServiceErr,
           isSubmission: true,
+          language: activeLanguageKey,
         });
         return;
       }
 
+      const subStatus = typeof data.status === 'string' ? data.status : undefined;
+      const passedCases = typeof data.testCasesPassed === 'number' ? data.testCasesPassed : undefined;
+      const totalCases = typeof data.totalTestCases === 'number' ? data.totalTestCases : undefined;
+      const score = typeof data.score === 'number' ? data.score : undefined;
+
       setLastRunResult({
-        status: data.status,
-        passedCases: data.testCasesPassed,
-        totalCases: data.totalTestCases,
-        caseResults: data.results,
-        score: data.score,
-        timeMs: data.executionTimeMs,
-        memoryKb: data.memoryKb,
+        status: subStatus,
+        passedCases,
+        totalCases,
+        caseResults: Array.isArray(data.results) ? (data.results as TestCaseResult[]) : undefined,
+        compile_output: typeof data.compile_output === 'string' ? data.compile_output : null,
+        stderr: typeof data.stderr === 'string' ? data.stderr : null,
+        score,
+        timeMs: typeof data.executionTimeMs === 'number' ? data.executionTimeMs : undefined,
+        memoryKb: typeof data.memoryKb === 'number' ? data.memoryKb : undefined,
         isSubmission: true,
+        language: typeof data.language === 'string' ? data.language : activeLanguageKey,
       });
 
-      if (data.status === 'Accepted' || (data.testCasesPassed && data.testCasesPassed === data.totalTestCases)) {
+      if (subStatus === 'Accepted' || (passedCases && totalCases && passedCases === totalCases)) {
         setSolvedQuestions((prev) => ({ ...prev, [currentQuestion.id]: true }));
       }
-      if (typeof data.score === 'number') {
-        setQuestionScores((prev) => ({ ...prev, [currentQuestion.id]: data.score }));
+      if (score !== undefined) {
+        setQuestionScores((prev) => ({ ...prev, [currentQuestion.id]: score }));
       }
     } catch {
       setLastRunResult({
-        status: 'Error',
-        stderr: 'Failed to record official submission to evaluation server.',
+        status: 'Service Unavailable',
+        stderr: 'Network failure reaching evaluation server. Your code is preserved and you were not penalized.',
+        isServiceError: true,
+        isSubmission: true,
       });
     } finally {
-      setIsSubmitting(false);
+      inFlightActionRef.current = false;
+      if (mountedRef.current) {
+        setIsSubmitting(false);
+      }
+    }
+  };
+
+  const handleRetryLastAction = () => {
+    const last = lastActionRef.current;
+    if (!last) {
+      loadSupportedLanguages();
+      return;
+    }
+    if (last.type === 'submit') {
+      handleSubmitCode();
+    } else {
+      handleRunCode(last.customInput);
     }
   };
 
   // Finalize & Submit Test (manual or when timer expires)
-  const handleFinalizeTest = async (isAutoSubmit = false) => {
-    const realAttemptId = attemptId || `att-${testId}-${user?.register_number || 'candidate'}`;
+  const handleFinalizeTest = useCallback(
+    async (isAutoSubmit = false) => {
+      if (isAutoSubmit) {
+        if (autoSubmitTriggeredRef.current) return;
+        autoSubmitTriggeredRef.current = true;
+      }
 
-    try {
-      const res = await fetch('/api/exam/submit-test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          attemptId: realAttemptId,
-          studentId: user?.id,
-          testId,
-          isAutoSubmit,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.terminated) {
-          router.replace(`/student/test/${testId}/result`);
+      const realAttemptId = attemptId || `att-${testId}-${user?.register_number || 'candidate'}`;
+
+      try {
+        const res = await fetch('/api/exam/submit-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            attemptId: realAttemptId,
+            studentId: user?.id,
+            testId,
+            isAutoSubmit,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (data.terminated) {
+            router.replace(`/student/test/${testId}/result`);
+            return;
+          }
+          if (!isAutoSubmit) {
+            alert(data.error || 'Failed to submit test. All questions must be answered before submitting.');
+          }
           return;
         }
-        alert(data.error || 'Failed to submit test. All questions must be answered before submitting.');
-        return;
+      } catch (err) {
+        console.warn('Finalize test warning:', err);
       }
-    } catch (err) {
-      console.warn('Finalize test warning:', err);
+
+      router.push(`/student/test/${testId}/result`);
+    },
+    [attemptId, testId, user?.id, user?.register_number, router]
+  );
+
+  // Re-sync countdown from server ends_at on tab focus/visibility and auto-submit if already expired
+  useEffect(() => {
+    if (!endsAt || !test || test.test_type === 'mcq') return;
+
+    const syncFromServerDeadline = () => {
+      const remaining = computeRemainingSecondsFromEndsAt(endsAt, test.duration_minutes || 60);
+      setRemainingTimerSeconds(remaining);
+      if (remaining <= 0 && attemptId && !autoSubmitTriggeredRef.current) {
+        void handleFinalizeTest(true);
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncFromServerDeadline();
+      }
+    };
+
+    window.addEventListener('focus', syncFromServerDeadline);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    let expiryTimeout: ReturnType<typeof setTimeout> | null = null;
+    if (remainingTimerSeconds !== null && remainingTimerSeconds <= 0 && attemptId && !autoSubmitTriggeredRef.current) {
+      expiryTimeout = setTimeout(() => {
+        void handleFinalizeTest(true);
+      }, 0);
     }
 
-    router.push(`/student/test/${testId}/result`);
-  };
+    return () => {
+      window.removeEventListener('focus', syncFromServerDeadline);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      if (expiryTimeout) clearTimeout(expiryTimeout);
+    };
+  }, [endsAt, test, attemptId, remainingTimerSeconds, handleFinalizeTest]);
 
   if (loading) {
     return (
@@ -516,10 +874,17 @@ export default function CodingTestPage() {
     );
   }
 
-  const solvedCount = Object.values(solvedQuestions).filter(Boolean).length;
-  const answeredCount = questions.filter(
-    (q) => (studentCodeMap[q.id] || '').trim().length > 0 || solvedQuestions[q.id] || questionScores[q.id] !== undefined
+  const solvedCount = questions.filter(
+    (q) => Boolean(solvedQuestions[q.id]) || (q.question_type === 'mcq' && Boolean(mcqAnswers[q.id]))
   ).length;
+  const answeredCount = questions.filter((q) => {
+    if (q.question_type === 'mcq') {
+      return Boolean(mcqAnswers[q.id]);
+    }
+    const qMap = codeByQuestionAndLanguage[q.id] || {};
+    const hasWrittenCode = Object.values(qMap).some((v) => v.trim().length > 0);
+    return hasWrittenCode || solvedQuestions[q.id] || questionScores[q.id] !== undefined;
+  }).length;
   const isAllAnswered = answeredCount === questions.length && questions.length > 0;
   const progressPercent = Math.round((solvedCount / questions.length) * 100);
 
@@ -602,7 +967,7 @@ export default function CodingTestPage() {
         {/* Right side: Countdown Timer & End Test */}
         <div className="flex items-center gap-3">
           <TimerBadge
-            initialSeconds={(test?.duration_minutes || 60) * 60}
+            initialSeconds={remainingTimerSeconds ?? (test?.duration_minutes || 60) * 60}
             onTimeExpire={() => handleFinalizeTest(true)}
           />
 
@@ -638,30 +1003,106 @@ export default function CodingTestPage() {
           />
         </div>
 
-        {/* RIGHT PANE: Monaco Editor + Console (7 cols on desktop) */}
+        {/* RIGHT PANE: MCQ Selector (for MCQ items in 'both' mode) OR Monaco Editor + Console */}
         <div className="lg:col-span-7 h-full flex flex-col gap-2 overflow-hidden">
-          {/* Top Half: Monaco Python Editor */}
-          <div className="flex-[6] min-h-[300px] overflow-hidden">
-            <PythonMonacoEditor
-              code={studentCodeMap[currentQuestion.id] || ''}
-              onChange={handleCodeChange}
-              starterCode={currentQuestion.starter_code}
-              saveStatus={saveStatus}
-              lastSavedText={lastSavedText}
-            />
-          </div>
+          {currentQuestion.question_type === 'mcq' ? (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 flex-1 overflow-y-auto flex flex-col justify-between space-y-6">
+              <div className="space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <div>
+                    <span className="px-2.5 py-1 rounded-full bg-purple-50 border border-purple-200 text-purple-700 font-bold text-[10px] uppercase tracking-wider">
+                      Multiple Choice Question ({currentQuestion.marks} Marks)
+                    </span>
+                    <h3 className="text-base font-bold text-slate-900 mt-2">Select Your Answer</h3>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500">{lastSavedText}</span>
+                </div>
 
-          {/* Bottom Half: Console & Execution Results */}
-          <div className="flex-[4] min-h-[220px] overflow-hidden">
-            <ConsolePanel
-              testCases={currentQuestion.test_cases || []}
-              isRunning={isRunning}
-              isSubmitting={isSubmitting}
-              onRunCode={handleRunCode}
-              onSubmitCode={handleSubmitCode}
-              lastRunResult={lastRunResult}
-            />
-          </div>
+                <div className="space-y-3">
+                  {(['A', 'B', 'C', 'D'] as const).map((optKey) => {
+                    const optText =
+                      optKey === 'A'
+                        ? currentQuestion.option_a
+                        : optKey === 'B'
+                        ? currentQuestion.option_b
+                        : optKey === 'C'
+                        ? currentQuestion.option_c
+                        : currentQuestion.option_d;
+                    if (!optText) return null;
+                    const isSelected = mcqAnswers[currentQuestion.id] === optKey;
+                    return (
+                      <button
+                        key={optKey}
+                        type="button"
+                        onClick={() => handleSelectMcqOption(currentQuestion.id, optKey)}
+                        className={`w-full text-left p-4 rounded-2xl border-2 transition flex items-start gap-3 ${
+                          isSelected
+                            ? 'bg-indigo-50/90 border-indigo-600 shadow-xs'
+                            : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300 hover:bg-white'
+                        }`}
+                      >
+                        <span
+                          className={`w-7 h-7 rounded-lg font-mono font-bold text-xs flex items-center justify-center shrink-0 border ${
+                            isSelected
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white text-slate-700 border-slate-300'
+                          }`}
+                        >
+                          {optKey}
+                        </span>
+                        <span className="text-sm text-slate-800 leading-relaxed font-medium pt-0.5 whitespace-pre-wrap">
+                          {optText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-500 flex items-center justify-between">
+                <span>Answers are saved immediately to the server and evaluated on test submission.</span>
+                {mcqAnswers[currentQuestion.id] && (
+                  <span className="font-mono font-bold text-indigo-700">
+                    Selected: Option {mcqAnswers[currentQuestion.id]}
+                  </span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Top Half: Multi-Language Monaco Editor */}
+              <div className="flex-[6] min-h-[300px] overflow-hidden">
+                <PythonMonacoEditor
+                  code={currentCode}
+                  onChange={handleCodeChange}
+                  starterCode={currentStarterCode}
+                  saveStatus={saveStatus}
+                  lastSavedText={lastSavedText}
+                  languages={languages}
+                  selectedLanguage={activeLanguage}
+                  onSelectLanguage={handleSelectLanguage}
+                  languagesLoading={languagesLoading}
+                  languagesUnavailable={languagesUnavailable}
+                  onRetryLanguages={loadSupportedLanguages}
+                  disabledLanguageSwitch={isRunning || isSubmitting}
+                />
+              </div>
+
+              {/* Bottom Half: Console & Execution Results */}
+              <div className="flex-[4] min-h-[220px] overflow-hidden">
+                <ConsolePanel
+                  testCases={currentQuestion.test_cases || []}
+                  isRunning={isRunning}
+                  isSubmitting={isSubmitting}
+                  onRunCode={handleRunCode}
+                  onSubmitCode={handleSubmitCode}
+                  onRetry={handleRetryLastAction}
+                  activeLanguageName={activeLanguage?.name}
+                  lastRunResult={lastRunResult}
+                />
+              </div>
+            </>
+          )}
         </div>
       </div>
 

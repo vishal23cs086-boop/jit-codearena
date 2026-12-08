@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { fetchTests, fetchAttempts, fetchStudents } from '@/lib/db';
 import { Test, TestAttempt, StudentProfile } from '@/types';
-import { exportToCsv } from '@/lib/utils';
+import { exportToCsv, formatScore } from '@/lib/utils';
 import { EmptyState } from '@/components/ui/EmptyState';
 import {
   Award,
@@ -136,7 +136,7 @@ export default function FirstCompletionTrackingPage() {
       Year: r.year,
       'Server Completed At': r.completedAt,
       'Time Taken': r.timeTakenDisplay,
-      'Final Score': r.score,
+      'Final Score': formatScore(r.score),
       Percentage: `${r.percentage}%`,
       'Tab Switches': r.tabSwitches,
     }));
@@ -273,7 +273,7 @@ export default function FirstCompletionTrackingPage() {
                     <td className="py-4 px-3 text-center text-slate-500">{row.completedAt}</td>
                     <td className="py-4 px-3 text-center text-slate-700 font-medium">{row.timeTakenDisplay}</td>
                     <td className="py-4 px-4 text-right text-sm font-bold text-emerald-600">
-                      {row.score} pts
+                      {formatScore(row.score)} pts
                     </td>
                   </tr>
                 ))}

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { formatScore } from '@/lib/utils';
 import {
   X,
   User,
@@ -364,7 +365,7 @@ export function StudentProfileDrawer({ studentId, onClose }: Props) {
                         </div>
                         <div className="text-right">
                           <span className="font-mono font-black text-sm text-indigo-700">
-                            {att.score}/{att.max_score}
+                            {formatScore(att.score)}/{att.max_score}
                           </span>
                           <span className={`block text-[10px] uppercase font-bold ${
                             att.status === 'terminated' ? 'text-rose-600 font-black' : 'text-slate-400'

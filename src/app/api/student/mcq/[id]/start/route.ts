@@ -25,7 +25,7 @@ export async function POST(
     }
 
     const { id } = await context.params;
-    const result = await startOrGetMcqAssessmentAttempt(id, session.id);
+    const result = await startOrGetMcqAssessmentAttempt(id, session.id, session.session_version);
 
     return NextResponse.json({
       success: true,

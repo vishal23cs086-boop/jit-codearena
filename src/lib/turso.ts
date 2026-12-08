@@ -1,6 +1,16 @@
 import { createClient, type Client } from '@libsql/client';
 import crypto from 'crypto';
-import { isAcademicYear, ordinalYear } from '@/lib/utils';
+import {
+  formatDepartmentLabel,
+  isAcademicYear,
+  isDepartmentEligible,
+  isValidTestDepartment,
+  normalizeDepartment,
+  normalizeTestType,
+  ordinalYear,
+  roundScore,
+} from '@/lib/utils';
+import { normalizeMemoryLimitKb } from '@/lib/execution/languages';
 import fs from 'fs';
 import path from 'path';
 import studentsMasterData from '@/data/students-master.json';
@@ -286,6 +296,41 @@ export async function initTursoDb(): Promise<void> {
       reset_by TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );`,
+
+    `CREATE TABLE IF NOT EXISTS execution_jobs (
+      id TEXT PRIMARY KEY,
+      mode TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      attempt_id TEXT,
+      test_id TEXT,
+      question_id TEXT NOT NULL,
+      language_id INTEGER NOT NULL,
+      language_key TEXT NOT NULL,
+      source_code TEXT NOT NULL,
+      time_limit_ms INTEGER NOT NULL,
+      memory_limit_kb INTEGER NOT NULL,
+      question_marks INTEGER DEFAULT 25,
+      attempt_number INTEGER DEFAULT 1,
+      provider TEXT NOT NULL,
+      judge0_tokens TEXT NOT NULL DEFAULT '[]',
+      case_meta TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      submission_id TEXT,
+      result_payload TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );`,
+
+    `CREATE TABLE IF NOT EXISTS test_questions (
+      id TEXT PRIMARY KEY,
+      test_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      order_index INTEGER NOT NULL DEFAULT 0,
+      marks REAL,
+      created_at TEXT NOT NULL,
+      UNIQUE(test_id, question_id)
     );`
   ];
 
@@ -373,6 +418,16 @@ export async function initTursoDb(): Promise<void> {
     'ALTER TABLE test_attempts ADD COLUMN reset_reason TEXT;',
     'ALTER TABLE questions ADD COLUMN code_block TEXT;',
     'CREATE INDEX IF NOT EXISTS idx_test_attempts_status ON test_attempts(status);',
+    'ALTER TABLE submissions ADD COLUMN language_id INTEGER;',
+    'ALTER TABLE code_executions ADD COLUMN language_id INTEGER;',
+    'CREATE INDEX IF NOT EXISTS idx_execution_jobs_student ON execution_jobs(student_id);',
+    'CREATE INDEX IF NOT EXISTS idx_execution_jobs_status ON execution_jobs(status);',
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_jobs_active_submit ON execution_jobs(student_id, attempt_id, question_id) WHERE mode = 'submit' AND status IN ('PENDING', 'FINALIZING');",
+    "ALTER TABLE tests ADD COLUMN department TEXT NOT NULL DEFAULT 'ALL';",
+    "ALTER TABLE tests ADD COLUMN question_bank TEXT NOT NULL DEFAULT 'default';",
+    'CREATE INDEX IF NOT EXISTS idx_tests_dept_year ON tests(department, year);',
+    'CREATE INDEX IF NOT EXISTS idx_test_questions_test ON test_questions(test_id);',
+    'CREATE INDEX IF NOT EXISTS idx_test_questions_question ON test_questions(question_id);',
   ];
 
   for (const alt of alters) {
@@ -388,6 +443,17 @@ export async function initTursoDb(): Promise<void> {
     await client.execute('UPDATE students SET is_archived = 0 WHERE is_archived IS NULL');
     await client.execute('UPDATE students SET account_deleted = 0 WHERE account_deleted IS NULL');
     await client.execute('UPDATE students SET session_version = 1 WHERE session_version IS NULL');
+    await client.execute("UPDATE tests SET department = 'ALL' WHERE department IS NULL OR TRIM(department) = ''");
+    await client.execute("UPDATE tests SET question_bank = 'default' WHERE question_bank IS NULL OR TRIM(question_bank) = ''");
+    // Safe idempotent migration: link existing test-dedicated questions into test_questions without modifying bank questions
+    await client.execute({
+      sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, marks, created_at)
+            SELECT 'tq-' || q.test_id || '-' || q.id, q.test_id, q.id, COALESCE(q.order_index, 0), q.marks, COALESCE(q.created_at, ?)
+            FROM questions q
+            INNER JOIN tests t ON q.test_id = t.id
+            WHERE q.test_id IS NOT NULL AND q.test_id != '' AND q.test_id != 'bank'`,
+      args: [new Date().toISOString()],
+    });
   } catch {
     // safe non-blocking
   }
@@ -677,6 +743,7 @@ export async function getStudentsWithDetails(filters?: {
   department?: string;
   status?: string;
   search?: string;
+  includeArchived?: boolean;
 }) {
   await initTursoDb();
   const client = getTursoClient();
@@ -702,9 +769,13 @@ export async function getStudentsWithDetails(filters?: {
       GROUP BY COALESCE(user_id, register_number)
     ) log ON (log.uid = s.id OR UPPER(TRIM(log.uid)) = UPPER(TRIM(s.register_number)))
     WHERE (s.account_deleted = 0 OR s.account_deleted IS NULL)
+  `;
+  if (!filters?.includeArchived && filters?.status !== 'archived') {
+    sql += `
       AND (s.is_archived = 0 OR s.is_archived IS NULL)
       AND (s.status != 'archived' OR s.status IS NULL)
-  `;
+    `;
+  }
   const args: any[] = [];
 
   if (filters?.year) {
@@ -723,9 +794,9 @@ export async function getStudentsWithDetails(filters?: {
 
   if (filters?.status && filters.status !== 'all') {
     if (filters.status === 'active') {
-      sql += ` AND (s.status = 'active' OR s.status IS NULL)`;
-    } else if (filters.status === 'disabled') {
-      sql += ` AND s.status = 'disabled'`;
+      sql += ` AND (s.status = 'active' OR s.status IS NULL) AND (s.is_archived = 0 OR s.is_archived IS NULL)`;
+    } else if (filters.status === 'disabled' || filters.status === 'deactivated') {
+      sql += ` AND (s.status = 'disabled' OR s.is_active = 0) AND (s.is_archived = 0 OR s.is_archived IS NULL)`;
     } else if (filters.status === 'archived') {
       sql += ` AND (s.status = 'archived' OR s.is_archived = 1)`;
     }
@@ -733,8 +804,8 @@ export async function getStudentsWithDetails(filters?: {
 
   if (filters?.search && filters.search.trim()) {
     const term = `%${filters.search.trim()}%`;
-    sql += ` AND (s.register_number LIKE ? OR s.full_name LIKE ?)`;
-    args.push(term, term);
+    sql += ` AND (s.register_number LIKE ? OR s.full_name LIKE ? OR s.email LIKE ?)`;
+    args.push(term, term, term);
   }
 
   sql += ` ORDER BY s.register_number ASC`;
@@ -744,8 +815,8 @@ export async function getStudentsWithDetails(filters?: {
   return res.rows.map((row: any) => {
     const rawAvg = row.avg_score;
     const rawMax = row.max_score;
-    const avgScore = rawAvg !== null && rawAvg !== undefined ? Math.round(Number(rawAvg)) : null;
-    const maxScore = rawMax !== null && rawMax !== undefined ? Math.round(Number(rawMax)) : null;
+    const avgScore = rawAvg !== null && rawAvg !== undefined ? roundScore(rawAvg) : null;
+    const maxScore = rawMax !== null && rawMax !== undefined ? roundScore(rawMax) : null;
 
     return {
       id: String(row.id),
@@ -801,7 +872,7 @@ export async function getStudentProfileDetails(studentId: string) {
     test_title: String(r.test_title || 'Assessment'),
     test_code: r.test_code ? String(r.test_code) : undefined,
     test_duration: Number(r.test_duration || 60),
-    score: Number(r.score || 0),
+    score: roundScore(r.score || 0),
     max_score: Number(r.max_score || 100),
     status: String(r.status || 'in_progress'),
     start_time: String(r.start_time),
@@ -846,10 +917,10 @@ export async function getStudentProfileDetails(studentId: string) {
     (a) => a.status === 'completed' || a.status === 'submitted' || a.status === 'auto_submitted'
   );
   const avgScore = completedAttempts.length > 0
-    ? Math.round(completedAttempts.reduce((acc, a) => acc + a.score, 0) / completedAttempts.length)
+    ? roundScore(completedAttempts.reduce((acc, a) => acc + a.score, 0) / completedAttempts.length)
     : 0;
   const highestScore = attempts.length > 0
-    ? Math.max(...attempts.map((a) => a.score))
+    ? roundScore(Math.max(...attempts.map((a) => a.score)))
     : 0;
 
   // 6. Proctoring Security History
@@ -1298,20 +1369,207 @@ export async function purgeAllStudentDataFromDb() {
 
 export async function bulkUpdateStudentsInDb(
   studentIds: string[],
-  action: 'disable' | 'enable' | 'archive',
+  action: 'disable' | 'deactivate' | 'enable' | 'archive',
   adminInfo?: { name?: string; role?: string }
 ) {
-  const targetStatus = action === 'disable' ? 'disabled' : action === 'archive' ? 'archived' : 'active';
+  const targetStatus =
+    action === 'disable' || action === 'deactivate'
+      ? 'disabled'
+      : action === 'archive'
+      ? 'archived'
+      : 'active';
   const results = [];
+  const failed: Array<{ id: string; error: string }> = [];
   for (const id of studentIds) {
     try {
       const res = await setStudentStatus(id, targetStatus, adminInfo);
       results.push(res);
-    } catch (err) {
+    } catch (err: any) {
+      failed.push({ id, error: err?.message || 'Update failed' });
       console.warn(`Bulk update error on student ${id}:`, err);
     }
   }
-  return { success: true, count: results.length };
+  return {
+    success: true,
+    count: results.length,
+    failedCount: failed.length,
+    updatedIds: results.map((r) => r.studentId),
+    historyPreserved: true,
+  };
+}
+
+export async function getExistingStudentsRollMapFromDb() {
+  await initTursoDb();
+  const client = getTursoClient();
+  const res = await client.execute(
+    `SELECT id, register_number, full_name, department, year, status
+     FROM students
+     WHERE (account_deleted = 0 OR account_deleted IS NULL)`
+  );
+  const map = new Map<
+    string,
+    { id: string; register_number: string; full_name: string; department: string; year: number; status: string }
+  >();
+  for (const row of res.rows as any[]) {
+    const reg = String(row.register_number || '').trim().toUpperCase();
+    if (!reg) continue;
+    map.set(reg, {
+      id: String(row.id),
+      register_number: reg,
+      full_name: String(row.full_name || ''),
+      department: String(row.department || ''),
+      year: Number(row.year || 2),
+      status: String(row.status || 'active'),
+    });
+  }
+  return map;
+}
+
+export async function bulkImportStudentsInDb(
+  rawRows: Array<{
+    row_number?: number;
+    full_name: string;
+    register_number: string;
+    department: string;
+    year: number | string | null;
+    section?: string;
+    email?: string;
+    phone?: string;
+    password?: string;
+  }>,
+  options: {
+    duplicateMode?: 'skip' | 'update';
+    adminInfo?: { name?: string; role?: string };
+  } = {}
+) {
+  await initTursoDb();
+  const client = getTursoClient();
+  const duplicateMode = options.duplicateMode === 'update' ? 'update' : 'skip';
+
+  const { validateAndAnnotateStudentRows } = await import('@/lib/students/bulkImport');
+  const existingMap = await getExistingStudentsRollMapFromDb();
+  const { rows: validatedRows } = validateAndAnnotateStudentRows(
+    rawRows.map((r, idx) => ({
+      row_number: r.row_number ?? idx + 1,
+      full_name: r.full_name,
+      register_number: r.register_number,
+      department: r.department,
+      year: r.year,
+      section: r.section,
+      email: r.email,
+      phone: r.phone,
+      password: r.password,
+    })),
+    existingMap
+  );
+
+  const now = new Date().toISOString();
+  let importedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  let invalidCount = 0;
+  const importedStudents: Array<{ id: string; register_number: string; full_name: string; department: string; year: number }> = [];
+
+  for (const row of validatedRows) {
+    if (row.status === 'invalid' || row.duplicate_in_file) {
+      invalidCount++;
+      continue;
+    }
+
+    if (row.exists_in_db && row.existing_student) {
+      if (duplicateMode === 'skip') {
+        skippedCount++;
+        continue;
+      }
+
+      // Preserve id, test_attempts, submissions, password_hash, and status unless updating metadata
+      await client.execute({
+        sql: `UPDATE students
+              SET full_name = ?,
+                  department = ?,
+                  year = ?,
+                  section = COALESCE(NULLIF(?, ''), section),
+                  email = COALESCE(NULLIF(?, ''), email),
+                  phone = COALESCE(NULLIF(?, ''), phone),
+                  updated_at = ?
+              WHERE id = ?`,
+        args: [
+          row.full_name,
+          row.department,
+          Number(row.year),
+          row.section || 'A',
+          row.email || null,
+          row.phone || null,
+          now,
+          row.existing_student.id,
+        ],
+      });
+      updatedCount++;
+      continue;
+    }
+
+    const studentId = `std-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+    const initialPassword = row.password && row.password.trim().length > 0 ? row.password.trim() : row.register_number;
+    const hashedPassword = hashPassword(initialPassword);
+    const yrNum = Number(row.year);
+    const academicBatch =
+      yrNum === 1 ? '2025-2029' : yrNum === 2 ? '2024-2028' : yrNum === 3 ? '2023-2027' : '2022-2026';
+
+    await client.execute({
+      sql: `INSERT INTO students (
+              id, register_number, full_name, email, department, year, section, phone,
+              password_hash, status, is_active, is_archived, account_deleted, session_version,
+              academic_year, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 0, 0, 1, ?, ?, ?)`,
+      args: [
+        studentId,
+        row.register_number,
+        row.full_name,
+        row.email,
+        row.department,
+        yrNum,
+        row.section || 'A',
+        row.phone || null,
+        hashedPassword,
+        academicBatch,
+        now,
+        now,
+      ],
+    });
+    importedCount++;
+    importedStudents.push({
+      id: studentId,
+      register_number: row.register_number,
+      full_name: row.full_name,
+      department: row.department,
+      year: yrNum,
+    });
+  }
+
+  const adminName = options.adminInfo?.name || 'Administrator';
+  await recordActivityLogInDb({
+    student_id: importedStudents[0]?.id || 'bulk-import',
+    student_name: adminName,
+    register_number: 'BULK-IMPORT',
+    event_type: 'ADMIN_BULK_STUDENT_IMPORT',
+    description: `${adminName} completed bulk student import (${importedCount} inserted, ${updatedCount} updated, ${skippedCount} duplicates skipped, ${invalidCount} invalid).`,
+    metadata: {
+      importedCount,
+      updatedCount,
+      skippedCount,
+      invalidCount,
+      duplicateMode,
+    },
+  });
+
+  return {
+    success: true,
+    importedCount,
+    updatedCount,
+    skippedCount,
+    invalidCount,
+    importedStudents,
+  };
 }
 
 // -------------------------------------------------------------
@@ -1404,6 +1662,7 @@ export async function updateHeartbeatInDb(data: {
   }
 
   const now = Date.now();
+  const dbStudent = validation.student || {};
 
   await client.execute({
     sql: `INSERT INTO student_presence (
@@ -1428,11 +1687,11 @@ export async function updateHeartbeatInDb(data: {
             ip_address = excluded.ip_address`,
     args: [
       data.student_id,
-      data.register_number.toUpperCase(),
-      data.full_name,
-      data.department,
-      data.year,
-      data.section || 'A',
+      String(dbStudent.register_number || data.register_number).toUpperCase(),
+      String(dbStudent.full_name || data.full_name),
+      normalizeDepartment(dbStudent.department || data.department),
+      Number(dbStudent.year || data.year),
+      String(dbStudent.section || data.section || 'A'),
       data.current_page || '/student/dashboard',
       data.active_assessment_id || null,
       data.current_question_index || 0,
@@ -1523,6 +1782,279 @@ export async function getPresenceListFromDb() {
 }
 
 // -------------------------------------------------------------
+// AUTHORITATIVE STUDENT ELIGIBILITY & TEST QUESTION RESOLUTION
+// -------------------------------------------------------------
+export function checkStudentEligibilityForTest(
+  student: { year: number | string; department?: string | null },
+  test: {
+    year: number | string;
+    department?: string | null;
+    is_archived?: number | boolean;
+    status?: string;
+    start_time?: string | null;
+    end_time?: string | null;
+  } | null,
+  options?: { allowDraftOrArchived?: boolean; enforceWindow?: boolean }
+): { eligible: boolean; reason?: string; statusCode?: number } {
+  if (!test) {
+    return { eligible: false, reason: 'Assessment not found or has been archived.', statusCode: 404 };
+  }
+
+  const testStatus = String(test.status || 'draft').toLowerCase();
+  const isArchived = Number(test.is_archived || 0) === 1 || testStatus === 'archived';
+  if (!options?.allowDraftOrArchived && (isArchived || testStatus === 'draft')) {
+    return { eligible: false, reason: 'Assessment not found or not available.', statusCode: 404 };
+  }
+
+  const studentYear = Number(student.year);
+  const testYear = Number(test.year || 2);
+  if (studentYear !== testYear) {
+    return {
+      eligible: false,
+      reason: `This assessment is configured strictly for ${ordinalYear(testYear)} Year students only.`,
+      statusCode: 403,
+    };
+  }
+
+  const testDept = normalizeDepartment(test.department);
+  if (!isDepartmentEligible(student.department, testDept)) {
+    return {
+      eligible: false,
+      reason: `Access Denied: This assessment is assigned exclusively to ${formatDepartmentLabel(testDept)} department students.`,
+      statusCode: 403,
+    };
+  }
+
+  if (options?.enforceWindow) {
+    if (testStatus !== 'live' && testStatus !== 'active' && testStatus !== 'published') {
+      return { eligible: false, reason: 'This assessment is not currently active.', statusCode: 403 };
+    }
+    const nowMs = Date.now();
+    if (test.start_time && nowMs < new Date(String(test.start_time)).getTime()) {
+      return { eligible: false, reason: 'Assessment window has not started.', statusCode: 403 };
+    }
+    if (test.end_time && nowMs > new Date(String(test.end_time)).getTime()) {
+      return { eligible: false, reason: 'Assessment window has closed.', statusCode: 403 };
+    }
+  }
+
+  return { eligible: true };
+}
+
+function mapQuestionRow(row: any, fallbackYear = 2) {
+  let parsedCases: any[] = [];
+  try {
+    parsedCases = row.test_cases ? JSON.parse(String(row.test_cases)) : [];
+  } catch {}
+  return {
+    id: String(row.id),
+    test_id: String(row.test_id || 'bank'),
+    title: String(row.title),
+    slug: String(row.id),
+    description: String(row.description || ''),
+    year: Number(row.year || fallbackYear),
+    question_type: (row.question_type ? String(row.question_type).toLowerCase() : 'coding') as 'coding' | 'mcq',
+    option_a: row.option_a ? String(row.option_a) : '',
+    option_b: row.option_b ? String(row.option_b) : '',
+    option_c: row.option_c ? String(row.option_c) : '',
+    option_d: row.option_d ? String(row.option_d) : '',
+    correct_answer: row.correct_answer ? String(row.correct_answer) : '',
+    source_pdf: row.source_pdf ? String(row.source_pdf) : undefined,
+    source_page: row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : undefined,
+    source_question_number:
+      row.source_question_number !== null && row.source_question_number !== undefined
+        ? Number(row.source_question_number)
+        : undefined,
+    difficulty: String(row.difficulty || 'medium'),
+    topic: String(row.topic || 'Algorithms'),
+    marks: Number(row.marks || (row.question_type === 'mcq' ? 2 : 20)),
+    initial_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
+    starter_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
+    solution_code: row.solution_code ? String(row.solution_code) : undefined,
+    test_cases: parsedCases,
+    time_limit: Number(row.time_limit || 2000),
+    time_limit_ms: Number(row.time_limit || 2000),
+    memory_limit: Number(row.memory_limit || 128),
+    memory_limit_kb: normalizeMemoryLimitKb(row.memory_limit, 131072),
+    input_format: String(row.input_format || ''),
+    output_format: String(row.output_format || ''),
+    constraints: String(row.constraints || ''),
+    order_index: Number(row.tq_order_index ?? row.order_index ?? 0),
+    is_active: true,
+    created_at: String(row.created_at || ''),
+  };
+}
+
+/**
+ * Resolves the exact isolated question pool for a given test without ever
+ * leaking or overwriting another test's question selection.
+ */
+export async function resolveTestQuestionPool(
+  testId: string,
+  testRow: { year: number | string; test_type?: string | null; question_bank?: string | null }
+) {
+  await initTursoDb();
+  const client = getTursoClient();
+  const testYear = Number(testRow.year || 2);
+  const testType = normalizeTestType(testRow.test_type);
+  const questionBank = String(testRow.question_bank || 'default').trim();
+
+  // 1. Explicit per-test question links in `test_questions` (isolated per test)
+  const linkedRes = await client.execute({
+    sql: `SELECT q.*, tq.order_index as tq_order_index
+          FROM test_questions tq
+          JOIN questions q ON tq.question_id = q.id
+          WHERE tq.test_id = ?
+            AND (q.is_archived = 0 OR q.is_archived IS NULL)
+            AND (q.is_active = 1 OR q.is_active IS NULL)
+          ORDER BY tq.order_index ASC, q.created_at ASC`,
+    args: [testId],
+  });
+  if (linkedRes.rows.length > 0) {
+    return linkedRes.rows.map((r: any) => mapQuestionRow(r, testYear));
+  }
+
+  // 2. Legacy test-dedicated rows (`questions.test_id = testId`)
+  const dedicatedRes = await client.execute({
+    sql: `SELECT * FROM questions
+          WHERE test_id = ?
+            AND (is_archived = 0 OR is_archived IS NULL)
+            AND (is_active = 1 OR is_active IS NULL)
+          ORDER BY order_index ASC, created_at ASC`,
+    args: [testId],
+  });
+  if (dedicatedRes.rows.length > 0) {
+    return dedicatedRes.rows.map((r: any) => mapQuestionRow(r, testYear));
+  }
+
+  // 3. Draw from the shared Question Bank (NEVER from another test's dedicated questions)
+  const conditions: string[] = [
+    'year = ?',
+    "(test_id = 'bank' OR test_id = '' OR test_id IS NULL)",
+    '(is_archived = 0 OR is_archived IS NULL)',
+    '(is_active = 1 OR is_active IS NULL)',
+  ];
+  const args: any[] = [testYear];
+
+  if (questionBank.startsWith('import:')) {
+    const impId = questionBank.slice('import:'.length).trim();
+    const impRes = await client.execute({
+      sql: 'SELECT filename FROM pdf_imports WHERE id = ? LIMIT 1',
+      args: [impId],
+    });
+    if (impRes.rows.length > 0 && impRes.rows[0].filename) {
+      conditions.push('source_pdf = ?');
+      args.push(String(impRes.rows[0].filename));
+    }
+  } else if (questionBank.startsWith('pdf:')) {
+    const pdfName = questionBank.slice('pdf:'.length).trim();
+    if (pdfName) {
+      conditions.push('source_pdf = ?');
+      args.push(pdfName);
+    }
+  }
+
+  // Filter by question_type according to test_type / question_bank
+  const bankType =
+    questionBank === 'coding_bank'
+      ? 'coding'
+      : questionBank === 'mcq_bank'
+      ? 'mcq'
+      : questionBank === 'both_bank'
+      ? 'both'
+      : testType;
+
+  if (bankType === 'coding') {
+    conditions.push("(question_type = 'coding' OR question_type IS NULL OR question_type = '')");
+  } else if (bankType === 'mcq') {
+    conditions.push("question_type = 'mcq'");
+  }
+  // 'both' includes both coding and mcq
+
+  const bankRes = await client.execute({
+    sql: `SELECT * FROM questions WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC`,
+    args,
+  });
+
+  return bankRes.rows.map((r: any) => mapQuestionRow(r, testYear));
+}
+
+export async function getQuestionBanksSummaryFromDb() {
+  await initTursoDb();
+  const client = getTursoClient();
+
+  const [poolCountsRes, pdfBanksRes, importsRes] = await Promise.all([
+    client.execute(`
+      SELECT year,
+             COALESCE(NULLIF(LOWER(TRIM(question_type)), ''), 'coding') as qtype,
+             COUNT(*) as count
+      FROM questions
+      WHERE (test_id = 'bank' OR test_id = '' OR test_id IS NULL)
+        AND (is_archived = 0 OR is_archived IS NULL)
+        AND (is_active = 1 OR is_active IS NULL)
+      GROUP BY year, qtype
+    `),
+    client.execute(`
+      SELECT year, source_pdf, COUNT(*) as count
+      FROM questions
+      WHERE source_pdf IS NOT NULL AND TRIM(source_pdf) != ''
+        AND (test_id = 'bank' OR test_id = '' OR test_id IS NULL)
+        AND (is_archived = 0 OR is_archived IS NULL)
+        AND (is_active = 1 OR is_active IS NULL)
+      GROUP BY year, source_pdf
+      ORDER BY source_pdf ASC
+    `),
+    client.execute(`
+      SELECT id, filename, academic_year, valid_questions, questions_extracted, status
+      FROM pdf_imports
+      WHERE status IN ('READY', 'IMPORTED')
+      ORDER BY created_at DESC
+    `),
+  ]);
+
+  const byYear: Record<number, { coding: number; mcq: number; both: number }> = {
+    1: { coding: 0, mcq: 0, both: 0 },
+    2: { coding: 0, mcq: 0, both: 0 },
+    3: { coding: 0, mcq: 0, both: 0 },
+    4: { coding: 0, mcq: 0, both: 0 },
+  };
+
+  for (const r of poolCountsRes.rows) {
+    const yr = Number(r.year || 2);
+    const qtype = String(r.qtype || 'coding');
+    const cnt = Number(r.count || 0);
+    if (!byYear[yr]) byYear[yr] = { coding: 0, mcq: 0, both: 0 };
+    if (qtype === 'mcq') byYear[yr].mcq += cnt;
+    else byYear[yr].coding += cnt;
+    byYear[yr].both = byYear[yr].coding + byYear[yr].mcq;
+  }
+
+  const pdfSources = pdfBanksRes.rows.map((r: any) => ({
+    key: `pdf:${String(r.source_pdf)}`,
+    label: `${String(r.source_pdf)} (Year ${Number(r.year)} • ${Number(r.count)} MCQs)`,
+    source_pdf: String(r.source_pdf),
+    year: Number(r.year || 2),
+    count: Number(r.count || 0),
+    question_type: 'mcq' as const,
+  }));
+
+  const pdfImports = importsRes.rows.map((r: any) => ({
+    id: String(r.id),
+    key: `import:${String(r.id)}`,
+    filename: String(r.filename),
+    year: Number(r.academic_year || 2),
+    count: Number(r.valid_questions || r.questions_extracted || 0),
+    status: String(r.status),
+  }));
+
+  return {
+    byYear,
+    pdfSources,
+    pdfImports,
+  };
+}
+
+// -------------------------------------------------------------
 // ASSESSMENT CRUD & SAFE ARCHIVING
 // -------------------------------------------------------------
 export async function getAssessmentsFromDb(includeArchived = false) {
@@ -1536,19 +2068,38 @@ export async function getAssessmentsFromDb(includeArchived = false) {
   const tests = [];
   for (const row of testsRes.rows) {
     const id = String(row.id);
-    // Count questions
+    // Count questions linked specifically to this test (test_questions or dedicated questions.test_id)
     const qCountRes = await client.execute({
-      sql: 'SELECT COUNT(*) as count FROM questions WHERE test_id = ?',
-      args: [id],
+      sql: `SELECT (
+              SELECT COUNT(*) FROM test_questions WHERE test_id = ?
+            ) as tq_count, (
+              SELECT COUNT(*) FROM questions WHERE test_id = ? AND (is_archived = 0 OR is_archived IS NULL)
+            ) as q_count`,
+      args: [id, id],
     });
-    const questionCount = Number(qCountRes.rows[0]?.count || 0);
+    const tqCount = Number(qCountRes.rows[0]?.tq_count || 0);
+    const qCount = Number(qCountRes.rows[0]?.q_count || 0);
+    const dedicatedCount = tqCount > 0 ? tqCount : qCount;
 
-    // Count participants/attempts
-    const aCountRes = await client.execute({
-      sql: 'SELECT COUNT(*) as count FROM test_attempts WHERE test_id = ?',
+    // Count participants, completed submissions, and score stats independently for this test
+    const aStatsRes = await client.execute({
+      sql: `SELECT
+              COUNT(*) as participant_count,
+              SUM(CASE WHEN status IN ('completed', 'submitted', 'auto_submitted') THEN 1 ELSE 0 END) as submission_count,
+              AVG(CASE WHEN status IN ('completed', 'submitted', 'auto_submitted') THEN score ELSE NULL END) as avg_score,
+              MAX(CASE WHEN status IN ('completed', 'submitted', 'auto_submitted') THEN score ELSE NULL END) as top_score
+            FROM test_attempts
+            WHERE test_id = ? AND status != 'reset'`,
       args: [id],
     });
-    const participantCount = Number(aCountRes.rows[0]?.count || 0);
+    const statsRow: any = aStatsRes.rows[0] || {};
+    const participantCount = Number(statsRow.participant_count || 0);
+    const submissionCount = Number(statsRow.submission_count || 0);
+    const averageScore = statsRow.avg_score !== null && statsRow.avg_score !== undefined ? roundScore(statsRow.avg_score) : 0;
+    const topScore = statsRow.top_score !== null && statsRow.top_score !== undefined ? roundScore(statsRow.top_score) : 0;
+
+    const dept = normalizeDepartment(row.department);
+    const testType = normalizeTestType(row.test_type);
 
     tests.push({
       id,
@@ -1568,11 +2119,18 @@ export async function getAssessmentsFromDb(includeArchived = false) {
       end_at: row.end_time ? String(row.end_time) : '',
       status: String(row.status || 'draft'),
       year: Number(row.year || 2),
-      question_count: Number(row.question_count || questionCount),
+      department: dept,
+      department_label: formatDepartmentLabel(dept),
+      question_bank: row.question_bank ? String(row.question_bank) : 'default',
+      test_type: testType,
+      question_count: Number(row.question_count || dedicatedCount),
       is_archived: Number(row.is_archived || 0) === 1,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
       participant_count: participantCount,
+      submission_count: submissionCount,
+      average_score: averageScore,
+      top_score: topScore,
     });
   }
 
@@ -1588,38 +2146,35 @@ export async function getAssessmentWithQuestions(id: string) {
   });
   if (testRes.rows.length === 0) return null;
   const testRow: any = testRes.rows[0];
+  const testYear = Number(testRow.year || 2);
 
-  const qRes = await client.execute({
-    sql: 'SELECT * FROM questions WHERE test_id = ? ORDER BY order_index ASC, created_at ASC',
+  // Load questions specifically linked to this test (test_questions first, then legacy questions.test_id)
+  const linkedRes = await client.execute({
+    sql: `SELECT q.*, tq.order_index as tq_order_index
+          FROM test_questions tq
+          JOIN questions q ON tq.question_id = q.id
+          WHERE tq.test_id = ?
+          ORDER BY tq.order_index ASC, q.created_at ASC`,
     args: [id],
   });
 
-  const questions = qRes.rows.map((q: any) => ({
-    id: String(q.id),
-    test_id: String(q.test_id),
-    title: String(q.title),
-    description: String(q.description),
-    difficulty: String(q.difficulty),
-    marks: Number(q.marks),
-    year: Number(q.year || testRow.year || 2),
-    topic: String(q.topic || 'Algorithms'),
-    initial_code: q.initial_code ? String(q.initial_code) : '',
-    solution_code: q.solution_code ? String(q.solution_code) : '',
-    test_cases: q.test_cases ? JSON.parse(String(q.test_cases)) : [],
-    time_limit: Number(q.time_limit || 2000),
-    memory_limit: Number(q.memory_limit || 128),
-    input_format: String(q.input_format || ''),
-    output_format: String(q.output_format || ''),
-    constraints: String(q.constraints || ''),
-    order_index: Number(q.order_index || 0),
-    created_at: String(q.created_at),
-  }));
+  const qRes =
+    linkedRes.rows.length > 0
+      ? linkedRes
+      : await client.execute({
+          sql: 'SELECT * FROM questions WHERE test_id = ? ORDER BY order_index ASC, created_at ASC',
+          args: [id],
+        });
+
+  const questions = qRes.rows.map((q: any) => mapQuestionRow(q, testYear));
 
   const aCountRes = await client.execute({
-    sql: 'SELECT COUNT(*) as count FROM test_attempts WHERE test_id = ?',
+    sql: "SELECT COUNT(*) as count FROM test_attempts WHERE test_id = ? AND status != 'reset'",
     args: [id],
   });
   const participantCount = Number(aCountRes.rows[0]?.count || 0);
+  const dept = normalizeDepartment(testRow.department);
+  const testType = normalizeTestType(testRow.test_type);
 
   return {
     id: String(testRow.id),
@@ -1638,12 +2193,17 @@ export async function getAssessmentWithQuestions(id: string) {
     end_time: testRow.end_time ? String(testRow.end_time) : '',
     end_at: testRow.end_time ? String(testRow.end_time) : '',
     status: String(testRow.status || 'draft'),
-    year: Number(testRow.year || 2),
+    year: testYear,
+    department: dept,
+    department_label: formatDepartmentLabel(dept),
+    question_bank: testRow.question_bank ? String(testRow.question_bank) : 'default',
+    test_type: testType,
     question_count: Number(testRow.question_count || questions.length),
     is_archived: Number(testRow.is_archived || 0) === 1,
     created_at: String(testRow.created_at),
     updated_at: String(testRow.updated_at),
     participant_count: participantCount,
+    question_ids: questions.map((q) => q.id),
     questions,
   };
 }
@@ -1666,16 +2226,33 @@ export async function createAssessmentInDb(data: {
   end_at?: string;
   status?: string;
   year?: number;
+  department?: string;
+  question_bank?: string;
+  test_type?: string;
   question_count?: number;
+  question_ids?: string[];
   questions?: Array<{
     title: string;
     description: string;
     difficulty?: string;
     marks?: number;
+    question_type?: 'coding' | 'mcq';
+    option_a?: string;
+    option_b?: string;
+    option_c?: string;
+    option_d?: string;
+    correct_answer?: string;
     initial_code?: string;
     starter_code?: string;
     solution_code?: string;
     test_cases?: any[];
+    time_limit?: number;
+    time_limit_ms?: number;
+    memory_limit?: number;
+    memory_limit_kb?: number;
+    input_format?: string;
+    output_format?: string;
+    constraints?: string;
     year?: number;
     topic?: string;
   }>;
@@ -1699,11 +2276,25 @@ export async function createAssessmentInDb(data: {
     throw err;
   }
 
+  // 2b. Department validation ('CSE' | 'AI&DS' | 'CSBS' | 'ALL')
+  const department = normalizeDepartment(data.department ?? 'ALL');
+  if (!isValidTestDepartment(department)) {
+    const err: any = new Error('Department must be CSE, AI&DS, CSBS, or ALL (All Departments).');
+    err.status = 400;
+    throw err;
+  }
+
+  // 2c. Assessment type & Question Bank normalization
+  const testType = normalizeTestType(data.test_type);
+  const questionBank = String(data.question_bank || 'default').trim() || 'default';
+
   // 3. Assessment code normalization & uniqueness
   const rawCode = (data.code || data.assessment_code || '').trim();
   let code = rawCode.toUpperCase();
   if (!code) {
-    code = `JIT-Y${testYear}-PY-${Math.floor(1000 + Math.random() * 9000)}`;
+    const deptCode = department === 'ALL' ? 'ALL' : department.replace(/[^A-Z0-9]/g, '');
+    const typeCode = testType === 'mcq' ? 'MCQ' : testType === 'both' ? 'MIX' : 'PY';
+    code = `JIT-Y${testYear}-${deptCode}-${typeCode}-${Math.floor(1000 + Math.random() * 9000)}`;
   }
 
   const dupRes = await client.execute({
@@ -1766,29 +2357,78 @@ export async function createAssessmentInDb(data: {
     }
   }
 
-  // 8. Available Question Pool & Count Validation
-  const pool = await getQuestionsFromDb({ year: testYear });
+  // 8. If question_bank references an unapproved PDF import, auto-approve valid questions into bank (without overwriting any test)
+  let resolvedImportQuestionIds: string[] = [];
+  if (questionBank.startsWith('import:') && (!data.question_ids || data.question_ids.length === 0)) {
+    const impId = questionBank.slice('import:'.length).trim();
+    const imp = await getPdfImportFromDb(impId);
+    if (imp) {
+      const existingInBank = await client.execute({
+        sql: `SELECT id FROM questions WHERE source_pdf = ? AND year = ? AND (test_id = 'bank' OR test_id = '' OR test_id IS NULL) AND (is_archived = 0 OR is_archived IS NULL)`,
+        args: [imp.filename, testYear],
+      });
+      if (existingInBank.rows.length > 0) {
+        resolvedImportQuestionIds = existingInBank.rows.map((r: any) => String(r.id));
+      } else {
+        const staged = await getPdfImportQuestionsFromDb(impId);
+        const approvable = staged.filter((q) => !q.is_duplicate && q.status !== 'DUPLICATE' && q.status !== 'REJECTED' && q.status !== 'NEEDS_REVIEW');
+        if (approvable.length > 0) {
+          const appRes = await approvePdfImportQuestionsInDb(impId, approvable.map((q) => q.id));
+          resolvedImportQuestionIds = appRes.createdQuestionIds;
+        }
+      }
+    }
+  }
+
+  // 9. Available Question Pool & Count Validation
+  const explicitQuestionIds = Array.isArray(data.question_ids) && data.question_ids.length > 0
+    ? data.question_ids
+    : resolvedImportQuestionIds;
   const attachedCount = Array.isArray(data.questions) ? data.questions.length : 0;
-  const availablePoolCount = Math.max(pool.length, attachedCount);
+
+  const bankFilterType =
+    questionBank === 'coding_bank'
+      ? 'coding'
+      : questionBank === 'mcq_bank'
+      ? 'mcq'
+      : questionBank === 'both_bank'
+      ? 'both'
+      : testType;
+
+  const bankPdf = questionBank.startsWith('pdf:') ? questionBank.slice('pdf:'.length).trim() : undefined;
+  const pool = await getQuestionsFromDb({
+    year: testYear,
+    question_type: bankFilterType,
+    source_pdf: bankPdf,
+    bankOnly: true,
+  });
+
+  const availablePoolCount =
+    explicitQuestionIds.length > 0
+      ? explicitQuestionIds.length
+      : attachedCount > 0
+      ? attachedCount
+      : pool.length;
+
   let qCount = Number(data.question_count || 0);
 
   if (qCount > availablePoolCount) {
     const err: any = new Error(
-      `Only ${availablePoolCount} questions are available in the Year ${testYear} question bank.`
+      `Only ${availablePoolCount} questions are available in the selected Year ${testYear} question bank.`
     );
     err.status = 400;
     throw err;
   }
   if (qCount <= 0) {
-    qCount = availablePoolCount; // Automatically allocate full pool
+    qCount = availablePoolCount;
   }
 
   const testId = data.id || `test-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const now = new Date().toISOString();
 
   await client.execute({
-    sql: `INSERT INTO tests (id, title, description, code, instructions, duration, total_marks, passing_marks, start_time, end_time, status, year, question_count, is_archived, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    sql: `INSERT INTO tests (id, title, description, code, instructions, duration, total_marks, passing_marks, start_time, end_time, status, year, department, question_bank, test_type, question_count, is_archived, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
     args: [
       testId,
       title,
@@ -1802,34 +2442,90 @@ export async function createAssessmentInDb(data: {
       endTime,
       data.status || 'draft',
       testYear,
+      department,
+      questionBank,
+      testType,
       qCount,
       now,
       now,
     ],
   });
 
+  // Link explicitly selected questions into `test_questions` (never mutating questions.test_id)
+  if (explicitQuestionIds.length > 0) {
+    for (let i = 0; i < explicitQuestionIds.length; i++) {
+      const qId = explicitQuestionIds[i];
+      const tqId = `tq-${testId}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, created_at)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [tqId, testId, qId, i, now],
+      });
+    }
+  }
+
+  // Insert inline custom questions created directly for this test and link them in `test_questions`
   if (data.questions && data.questions.length > 0) {
     for (let i = 0; i < data.questions.length; i++) {
       const q = data.questions[i];
       const qId = `q-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+      const qType = q.question_type || (testType === 'mcq' ? 'mcq' : 'coding');
+      const starterCode = q.starter_code !== undefined ? q.starter_code : (q.initial_code || '');
+      const rawTime =
+        q.time_limit !== undefined
+          ? Number(q.time_limit)
+          : q.time_limit_ms !== undefined
+          ? Number(q.time_limit_ms)
+          : 2000;
+      const timeLimit = Number.isFinite(rawTime) && rawTime > 0 ? Math.round(rawTime) : 2000;
+      const rawMem =
+        q.memory_limit !== undefined
+          ? Number(q.memory_limit)
+          : q.memory_limit_kb !== undefined
+          ? Math.round(Number(q.memory_limit_kb) / 1024)
+          : 128;
+      const memoryLimit = Number.isFinite(rawMem) && rawMem > 0 ? Math.round(rawMem) : 128;
+      const inputFormat = q.input_format !== undefined ? String(q.input_format) : '';
+      const outputFormat = q.output_format !== undefined ? String(q.output_format) : '';
+      const constraints = q.constraints !== undefined ? String(q.constraints) : '';
+
       await client.execute({
-        sql: `INSERT INTO questions (id, test_id, title, description, difficulty, marks, initial_code, solution_code, test_cases, order_index, year, topic, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO questions (id, test_id, title, description, difficulty, marks, question_type, option_a, option_b, option_c, option_d, correct_answer, initial_code, starter_code, solution_code, test_cases, time_limit, memory_limit, input_format, output_format, constraints, order_index, year, topic, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           qId,
           testId,
           q.title.trim(),
           q.description || '',
           q.difficulty || 'medium',
-          q.marks || 20,
-          q.starter_code || q.initial_code || '',
+          q.marks || (qType === 'mcq' ? 2 : 20),
+          qType,
+          q.option_a || null,
+          q.option_b || null,
+          q.option_c || null,
+          q.option_d || null,
+          q.correct_answer ? q.correct_answer.toUpperCase().trim() : null,
+          starterCode,
+          starterCode,
           q.solution_code || '',
           JSON.stringify(q.test_cases || []),
+          timeLimit,
+          memoryLimit,
+          inputFormat,
+          outputFormat,
+          constraints,
           i,
           q.year ? Number(q.year) : testYear,
           q.topic || 'Algorithms',
           now,
         ],
+      });
+
+      const tqId = `tq-${testId}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, marks, created_at)
+              VALUES (?, ?, ?, ?, ?, ?)`,
+        args: [tqId, testId, qId, i, q.marks || (qType === 'mcq' ? 2 : 20), now],
       });
     }
   }
@@ -1857,13 +2553,23 @@ export async function updateAssessmentInDb(
     status?: string;
     is_archived?: boolean | number;
     year?: number;
+    department?: string;
+    question_bank?: string;
+    test_type?: string;
     question_count?: number;
+    question_ids?: string[];
     questions?: Array<{
       id?: string;
       title: string;
       description: string;
       difficulty?: string;
       marks?: number;
+      question_type?: 'coding' | 'mcq';
+      option_a?: string;
+      option_b?: string;
+      option_c?: string;
+      option_d?: string;
+      correct_answer?: string;
       initial_code?: string;
       solution_code?: string;
       test_cases?: any[];
@@ -1937,6 +2643,46 @@ export async function updateAssessmentInDb(
     }
     updates.push('year = ?');
     args.push(targetYear);
+  }
+
+  // 3b. Department validation & protection
+  if (data.department !== undefined) {
+    const targetDept = normalizeDepartment(data.department);
+    if (!isValidTestDepartment(targetDept)) {
+      const err: any = new Error('Department must be CSE, AI&DS, CSBS, or ALL (All Departments).');
+      err.status = 400;
+      throw err;
+    }
+    if (attemptsCount > 0 && targetDept !== existing.department) {
+      const err: any = new Error('Cannot change department because student attempts already exist for this assessment.');
+      err.status = 400;
+      throw err;
+    }
+    updates.push('department = ?');
+    args.push(targetDept);
+  }
+
+  // 3c. Assessment Type & Question Bank protection
+  const targetTestType = data.test_type !== undefined ? normalizeTestType(data.test_type) : existing.test_type;
+  if (data.test_type !== undefined) {
+    if (attemptsCount > 0 && targetTestType !== existing.test_type) {
+      const err: any = new Error('Cannot change assessment type because student attempts already exist.');
+      err.status = 400;
+      throw err;
+    }
+    updates.push('test_type = ?');
+    args.push(targetTestType);
+  }
+
+  const targetQuestionBank = data.question_bank !== undefined ? String(data.question_bank).trim() || 'default' : existing.question_bank;
+  if (data.question_bank !== undefined) {
+    if (attemptsCount > 0 && targetQuestionBank !== existing.question_bank) {
+      const err: any = new Error('Cannot change question bank because student attempts already exist.');
+      err.status = 400;
+      throw err;
+    }
+    updates.push('question_bank = ?');
+    args.push(targetQuestionBank);
   }
 
   // 4. Duration validation
@@ -2039,15 +2785,33 @@ export async function updateAssessmentInDb(
   }
 
   // 7. Question pool validation
-  const pool = await getQuestionsFromDb({ year: targetYear });
-  const attachedCount = Array.isArray(data.questions) ? data.questions.length : (existing.questions?.length || 0);
+  const bankFilterType =
+    targetQuestionBank === 'coding_bank'
+      ? 'coding'
+      : targetQuestionBank === 'mcq_bank'
+      ? 'mcq'
+      : targetQuestionBank === 'both_bank'
+      ? 'both'
+      : targetTestType;
+  const bankPdf = targetQuestionBank.startsWith('pdf:') ? targetQuestionBank.slice('pdf:'.length).trim() : undefined;
+  const pool = await getQuestionsFromDb({
+    year: targetYear,
+    question_type: bankFilterType,
+    source_pdf: bankPdf,
+    bankOnly: true,
+  });
+  const attachedCount = Array.isArray(data.question_ids) && data.question_ids.length > 0
+    ? data.question_ids.length
+    : Array.isArray(data.questions) && data.questions.length > 0
+    ? data.questions.length
+    : (existing.questions?.length || 0);
   const availablePoolCount = Math.max(pool.length, attachedCount);
 
   if (data.question_count !== undefined) {
     const qc = Number(data.question_count);
     if (qc > availablePoolCount) {
       const err: any = new Error(
-        `Only ${availablePoolCount} questions are available in the Year ${targetYear} question bank.`
+        `Only ${availablePoolCount} questions are available in the selected Year ${targetYear} question bank.`
       );
       err.status = 400;
       throw err;
@@ -2062,7 +2826,26 @@ export async function updateAssessmentInDb(
     args,
   });
 
-  // If questions are provided and no active attempts, replace questions
+  // Update test_questions links if explicit question_ids provided and no attempts exist
+  if (Array.isArray(data.question_ids)) {
+    if (attemptsCount > 0) {
+      const err: any = new Error('Assessment questions cannot be modified because candidate attempts already exist.');
+      err.status = 400;
+      throw err;
+    }
+    await client.execute({ sql: 'DELETE FROM test_questions WHERE test_id = ?', args: [id] });
+    for (let i = 0; i < data.question_ids.length; i++) {
+      const qId = data.question_ids[i];
+      const tqId = `tq-${id}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, created_at)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [tqId, id, qId, i, now],
+      });
+    }
+  }
+
+  // If inline questions are provided and no active attempts, replace test-owned questions (never bank questions!)
   if (data.questions && data.questions.length > 0) {
     if (attemptsCount > 0) {
       const err: any = new Error('Assessment questions cannot be modified because candidate attempts already exist.');
@@ -2073,28 +2856,59 @@ export async function updateAssessmentInDb(
       sql: 'DELETE FROM questions WHERE test_id = ?',
       args: [id],
     });
+    if (!Array.isArray(data.question_ids)) {
+      await client.execute({ sql: 'DELETE FROM test_questions WHERE test_id = ?', args: [id] });
+    }
     for (let i = 0; i < data.questions.length; i++) {
       const q = data.questions[i];
-      const qId = q.id || `q-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`;
-      await client.execute({
-        sql: `INSERT INTO questions (id, test_id, title, description, difficulty, marks, initial_code, solution_code, test_cases, order_index, year, topic, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          qId,
-          id,
-          q.title.trim(),
-          q.description || '',
-          q.difficulty || 'medium',
-          q.marks || 20,
-          q.initial_code || 'def solution():\n    pass\n',
-          q.solution_code || '',
-          JSON.stringify(q.test_cases || []),
-          i,
-          q.year ? Number(q.year) : targetYear,
-          q.topic || 'Algorithms',
-          now,
-        ],
+      const qId = q.id && !q.id.startsWith('q-') ? q.id : `q-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+      // Check if this is an existing bank question; if so, link in test_questions without deleting/modifying the bank question
+      const bankCheck = await client.execute({
+        sql: 'SELECT test_id FROM questions WHERE id = ? LIMIT 1',
+        args: [qId],
       });
+      if (bankCheck.rows.length > 0 && String(bankCheck.rows[0].test_id || '') === 'bank') {
+        const tqId = `tq-${id}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+        await client.execute({
+          sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, marks, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          args: [tqId, id, qId, i, q.marks || 20, now],
+        });
+      } else {
+        const qType = q.question_type || (targetTestType === 'mcq' ? 'mcq' : 'coding');
+        await client.execute({
+          sql: `INSERT OR REPLACE INTO questions (id, test_id, title, description, difficulty, marks, question_type, option_a, option_b, option_c, option_d, correct_answer, initial_code, starter_code, solution_code, test_cases, order_index, year, topic, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            qId,
+            id,
+            q.title.trim(),
+            q.description || '',
+            q.difficulty || 'medium',
+            q.marks || (qType === 'mcq' ? 2 : 20),
+            qType,
+            q.option_a || null,
+            q.option_b || null,
+            q.option_c || null,
+            q.option_d || null,
+            q.correct_answer ? q.correct_answer.toUpperCase().trim() : null,
+            q.initial_code || 'def solution():\n    pass\n',
+            q.initial_code || 'def solution():\n    pass\n',
+            q.solution_code || '',
+            JSON.stringify(q.test_cases || []),
+            i,
+            q.year ? Number(q.year) : targetYear,
+            q.topic || 'Algorithms',
+            now,
+          ],
+        });
+        const tqId = `tq-${id}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+        await client.execute({
+          sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, marks, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          args: [tqId, id, qId, i, q.marks || (qType === 'mcq' ? 2 : 20), now],
+        });
+      }
     }
   }
 
@@ -2111,6 +2925,11 @@ export async function duplicateAssessmentInDb(id: string) {
   const newTitle = `${source.title} (Copy)`;
   const newCode = `${source.code || 'TEST'}-COPY-${Date.now().toString().slice(-4)}`;
 
+  const bankQuestionIds = (source.questions || [])
+    .filter((q) => q.test_id === 'bank' || !q.test_id)
+    .map((q) => q.id);
+  const ownedQuestions = (source.questions || []).filter((q) => q.test_id && q.test_id !== 'bank');
+
   return createAssessmentInDb({
     title: newTitle,
     description: source.description,
@@ -2119,15 +2938,29 @@ export async function duplicateAssessmentInDb(id: string) {
     duration: source.duration,
     total_marks: source.total_marks,
     passing_marks: source.passing_marks,
+    year: source.year,
+    department: source.department,
+    question_bank: source.question_bank,
+    test_type: source.test_type,
+    question_count: source.question_count,
     status: 'draft',
-    questions: source.questions.map((q) => ({
+    question_ids: bankQuestionIds.length > 0 ? bankQuestionIds : undefined,
+    questions: ownedQuestions.map((q) => ({
       title: q.title,
       description: q.description,
       difficulty: q.difficulty,
       marks: q.marks,
+      question_type: q.question_type,
+      option_a: q.option_a,
+      option_b: q.option_b,
+      option_c: q.option_c,
+      option_d: q.option_d,
+      correct_answer: q.correct_answer,
       initial_code: q.initial_code,
       solution_code: q.solution_code,
       test_cases: q.test_cases,
+      year: q.year,
+      topic: q.topic,
     })),
   });
 }
@@ -2154,12 +2987,13 @@ export async function deleteOrArchiveAssessmentInDb(id: string) {
       message: `Assessment has ${attemptsCount} student attempt records. Safely archived to preserve institutional history.`,
     };
   } else {
-    // Safe hard delete since no student records exist
-    await client.execute({ sql: 'DELETE FROM questions WHERE test_id = ?', args: [id] });
+    // Safe hard delete since no student records exist (never deletes 'bank' questions!)
+    await client.execute({ sql: 'DELETE FROM test_questions WHERE test_id = ?', args: [id] });
+    await client.execute({ sql: "DELETE FROM questions WHERE test_id = ? AND test_id != 'bank'", args: [id] });
     await client.execute({ sql: 'DELETE FROM tests WHERE id = ?', args: [id] });
     return {
       action: 'deleted',
-      message: 'Assessment and all associated questions deleted successfully.',
+      message: 'Assessment and all associated test links deleted successfully.',
     };
   }
 }
@@ -2235,6 +3069,9 @@ export async function getQuestionsFromDb(filters?: {
   test_id?: string;
   topic?: string;
   difficulty?: string;
+  question_type?: string;
+  source_pdf?: string;
+  bankOnly?: boolean;
 }) {
   await initTursoDb();
   const client = getTursoClient();
@@ -2249,6 +3086,8 @@ export async function getQuestionsFromDb(filters?: {
   if (filters?.test_id) {
     sql += ' AND test_id = ?';
     args.push(filters.test_id);
+  } else if (filters?.bankOnly) {
+    sql += " AND (test_id = 'bank' OR test_id = '' OR test_id IS NULL)";
   }
   if (filters?.topic && filters.topic !== 'all') {
     sql += ' AND topic = ?';
@@ -2258,35 +3097,23 @@ export async function getQuestionsFromDb(filters?: {
     sql += ' AND LOWER(difficulty) = LOWER(?)';
     args.push(filters.difficulty);
   }
+  if (filters?.question_type && filters.question_type !== 'all' && filters.question_type !== 'both') {
+    const qt = filters.question_type.toLowerCase();
+    if (qt === 'coding') {
+      sql += " AND (question_type = 'coding' OR question_type IS NULL OR question_type = '')";
+    } else if (qt === 'mcq') {
+      sql += " AND question_type = 'mcq'";
+    }
+  }
+  if (filters?.source_pdf) {
+    sql += ' AND source_pdf = ?';
+    args.push(filters.source_pdf);
+  }
 
   sql += ' ORDER BY created_at DESC';
 
   const res = await client.execute({ sql, args });
-  return res.rows.map((row: any) => ({
-    id: String(row.id),
-    test_id: String(row.test_id),
-    title: String(row.title),
-    slug: String(row.id),
-    description: String(row.description),
-    year: Number(row.year || 2),
-    difficulty: String(row.difficulty),
-    topic: String(row.topic || 'Algorithms'),
-    marks: Number(row.marks || 20),
-    initial_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    starter_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    solution_code: row.solution_code ? String(row.solution_code) : undefined,
-    test_cases: row.test_cases ? JSON.parse(String(row.test_cases)) : [],
-    time_limit: Number(row.time_limit || 2000),
-    time_limit_ms: Number(row.time_limit || 2000),
-    memory_limit: Number(row.memory_limit || 128),
-    memory_limit_kb: Number(row.memory_limit || 128) * 1024,
-    input_format: String(row.input_format || ''),
-    output_format: String(row.output_format || ''),
-    constraints: String(row.constraints || ''),
-    order_index: Number(row.order_index || 0),
-    is_active: true,
-    created_at: String(row.created_at),
-  }));
+  return res.rows.map((row: any) => mapQuestionRow(row, filters?.year || 2));
 }
 
 export async function getQuestionByIdFromDb(id: string) {
@@ -2297,31 +3124,7 @@ export async function getQuestionByIdFromDb(id: string) {
     args: [id],
   });
   if (res.rows.length === 0) return null;
-  const row: any = res.rows[0];
-  return {
-    id: String(row.id),
-    test_id: String(row.test_id),
-    title: String(row.title),
-    slug: String(row.id),
-    description: String(row.description),
-    year: Number(row.year || 2),
-    difficulty: String(row.difficulty),
-    topic: String(row.topic || 'Algorithms'),
-    marks: Number(row.marks || 20),
-    initial_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    starter_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    solution_code: row.solution_code ? String(row.solution_code) : undefined,
-    test_cases: row.test_cases ? JSON.parse(String(row.test_cases)) : [],
-    time_limit: Number(row.time_limit || 2000),
-    time_limit_ms: Number(row.time_limit || 2000),
-    memory_limit: Number(row.memory_limit || 128),
-    memory_limit_kb: Number(row.memory_limit || 128) * 1024,
-    input_format: String(row.input_format || ''),
-    output_format: String(row.output_format || ''),
-    constraints: String(row.constraints || ''),
-    is_active: true,
-    created_at: String(row.created_at),
-  };
+  return mapQuestionRow(res.rows[0], 2);
 }
 
 export async function createQuestionInDb(data: {
@@ -2564,7 +3367,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
   await initTursoDb();
   const client = getTursoClient();
 
-  // 1. Authenticate & load student from Turso DB
+  // 1. Authenticate & load student from Turso DB (authoritative source of truth for year & department)
   const validation = await validateStudentAccountAndSession(studentId, sessionVersion);
   if (!validation.valid) {
     const err: any = new Error(validation.message);
@@ -2573,6 +3376,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
   }
   const student: any = validation.student;
   const studentYear = Number(student.year);
+  const studentDept = normalizeDepartment(student.department);
 
   // 2. Load assessment from Turso DB
   const tRes = await client.execute({
@@ -2586,41 +3390,42 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
   }
   const test: any = tRes.rows[0];
   const testYear = Number(test.year || 2);
+  const testDept = normalizeDepartment(test.department);
+  const testType = normalizeTestType(test.test_type);
 
   // If this assessment is an MCQ assessment, delegate directly to MCQ engine
-  if (test.test_type === 'mcq') {
-    return await startOrGetMcqAssessmentAttempt(testId, studentId);
+  if (testType === 'mcq') {
+    return await startOrGetMcqAssessmentAttempt(testId, studentId, sessionVersion);
   }
 
-  // 3. Status Guard: Must be live/active/published
-  const testStatus = String(test.status || 'draft').toLowerCase();
-  if (testStatus !== 'live' && testStatus !== 'active' && testStatus !== 'published') {
-    const err: any = new Error('This assessment is not currently active.');
+  // 3. Authoritative Status, Window, Academic Year & Department Guard
+  const eligibility = checkStudentEligibilityForTest(student, test, { enforceWindow: true });
+  if (!eligibility.eligible) {
+    const err: any = new Error(eligibility.reason || 'Access denied.');
+    err.status = eligibility.statusCode || 403;
+    throw err;
+  }
+
+  // 4. Active attempt cross-test isolation: block switching to another test while an attempt is in progress
+  const otherActiveRes = await client.execute({
+    sql: `SELECT ta.id, ta.test_id, t.title as test_title
+          FROM test_attempts ta
+          LEFT JOIN tests t ON ta.test_id = t.id
+          WHERE ta.student_id = ? AND ta.test_id != ?
+            AND (ta.status = 'in_progress' OR ta.status = 'not_started')
+          LIMIT 1`,
+    args: [studentId, testId],
+  });
+  if (otherActiveRes.rows.length > 0) {
+    const other: any = otherActiveRes.rows[0];
+    const err: any = new Error(
+      `You already have an active assessment attempt in progress (${other.test_title || other.test_id}). Complete or submit it before starting another test.`
+    );
     err.status = 403;
     throw err;
   }
 
-  // 4. Server-Authoritative Assessment Window Guard
-  const nowMs = Date.now();
-  if (test.start_time && nowMs < new Date(test.start_time).getTime()) {
-    const err: any = new Error('Assessment window has not started.');
-    err.status = 403;
-    throw err;
-  }
-  if (test.end_time && nowMs > new Date(test.end_time).getTime()) {
-    const err: any = new Error('Assessment window has closed.');
-    err.status = 403;
-    throw err;
-  }
-
-  // 5. Strict Server-Side Academic Year Guard
-  if (studentYear !== testYear) {
-    const err: any = new Error('This assessment is not available for your academic year.');
-    err.status = 403;
-    throw err;
-  }
-
-  // 6. Check for active or previous attempt (excluding reset attempts)
+  // 5. Check for active or previous attempt on THIS test (excluding reset attempts)
   const attRes = await client.execute({
     sql: "SELECT * FROM test_attempts WHERE student_id = ? AND test_id = ? AND status != 'reset' ORDER BY start_time DESC LIMIT 1",
     args: [studentId, testId],
@@ -2657,7 +3462,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     });
 
     if (aqRes.rows.length > 0) {
-      // FROZEN SET: DO NOT RANDOMIZE AGAIN
+      // FROZEN SET: DO NOT RANDOMIZE AGAIN (strip hidden cases & MCQ correct_answer)
       const assignedQuestions = aqRes.rows.map((row: any) => {
         const testCases = row.test_cases ? JSON.parse(String(row.test_cases)) : [];
         const sanitizedCases = testCases.map((tc: any) => ({
@@ -2668,6 +3473,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
           weight: tc.weight || 1,
           explanation: tc.explanation || '',
         }));
+        const qType = row.question_type ? String(row.question_type).toLowerCase() : 'coding';
 
         return {
           id: String(row.id),
@@ -2675,9 +3481,14 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
           title: String(row.title),
           slug: String(row.id),
           description: String(row.description),
+          question_type: qType as 'coding' | 'mcq',
+          option_a: qType === 'mcq' ? String(row.option_a || '') : undefined,
+          option_b: qType === 'mcq' ? String(row.option_b || '') : undefined,
+          option_c: qType === 'mcq' ? String(row.option_c || '') : undefined,
+          option_d: qType === 'mcq' ? String(row.option_d || '') : undefined,
           difficulty: String(row.difficulty),
           topic: String(row.topic || 'Algorithms'),
-          marks: Number(row.marks || 20),
+          marks: Number(row.marks || (qType === 'mcq' ? 2 : 20)),
           year: Number(row.year),
           initial_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
           starter_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
@@ -2685,7 +3496,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
           output_format: String(row.output_format || ''),
           constraints: String(row.constraints || ''),
           time_limit_ms: Number(row.time_limit || 2000),
-          memory_limit_kb: Number(row.memory_limit || 128000),
+          memory_limit_kb: normalizeMemoryLimitKb(row.memory_limit, 131072),
           order_index: Number(row.question_order || 0),
           test_cases: sanitizedCases,
         };
@@ -2718,6 +3529,10 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
           duration_minutes: Number(test.duration || 60),
           total_marks: Number(test.total_marks || 100),
           year: testYear,
+          department: testDept,
+          department_label: formatDepartmentLabel(testDept),
+          test_type: testType,
+          question_bank: String(test.question_bank || 'default'),
           question_count: assignedQuestions.length,
           instructions: String(test.instructions || ''),
         },
@@ -2726,36 +3541,12 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     }
   }
 
-  // 7. Query eligible question pool strictly for student's year. Coding tests
-  // only draw coding questions: PDF-imported MCQs share the 'bank' pool and
-  // can't be answered in the code editor (MCQ tests have their own start flow).
-  const poolRes = await client.execute({
-    sql: `SELECT * FROM questions
-          WHERE year = ? AND (test_id = ? OR test_id = 'bank' OR test_id = '' OR test_id IS NULL)
-            AND (question_type = 'coding' OR question_type IS NULL OR question_type = '')
-          ORDER BY created_at DESC`,
-    args: [studentYear, testId],
+  // 6. Resolve isolated question pool for THIS test (test_questions -> test-dedicated -> configured question_bank)
+  const pool = await resolveTestQuestionPool(testId, {
+    year: testYear,
+    test_type: testType,
+    question_bank: test.question_bank,
   });
-
-  const pool = poolRes.rows.map((row: any) => ({
-    id: String(row.id),
-    test_id: String(row.test_id),
-    title: String(row.title),
-    slug: String(row.id),
-    description: String(row.description),
-    difficulty: String(row.difficulty),
-    topic: String(row.topic || 'Algorithms'),
-    marks: Number(row.marks || 20),
-    year: Number(row.year),
-    initial_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    starter_code: row.starter_code ? String(row.starter_code) : (row.initial_code ? String(row.initial_code) : ''),
-    input_format: String(row.input_format || ''),
-    output_format: String(row.output_format || ''),
-    constraints: String(row.constraints || ''),
-    time_limit_ms: Number(row.time_limit || 2000),
-    memory_limit_kb: Number(row.memory_limit || 128000),
-    test_cases: row.test_cases ? JSON.parse(String(row.test_cases)) : [],
-  }));
 
   // Determine configured number of questions
   const configuredCount = Number(test.question_count || 0);
@@ -2771,24 +3562,46 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     throw err;
   }
 
-  // 8. Cryptographically secure server-side randomization (Fisher-Yates)
+  // 7. Cryptographically secure server-side randomization (Fisher-Yates)
   // Ensure every question selected has question.year === studentYear
-  const eligiblePool = pool.filter((q) => q.year === studentYear);
-  for (let i = eligiblePool.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
-    [eligiblePool[i], eligiblePool[j]] = [eligiblePool[j], eligiblePool[i]];
+  const shufflePool = <T,>(arr: T[]): T[] => {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  };
+
+  const eligiblePool = shufflePool(pool.filter((q) => q.year === studentYear));
+
+  // Select the configured number of questions; if test_type === 'both' and both types exist,
+  // guarantee a mixed selection rather than risking all-MCQ or all-coding from an imbalanced bank.
+  let selectedQuestions: typeof eligiblePool;
+  if (testType === 'both' && requiredCount >= 2) {
+    const codingItems = eligiblePool.filter((q) => (q.question_type || 'coding') !== 'mcq');
+    const mcqItems = eligiblePool.filter((q) => q.question_type === 'mcq');
+    if (codingItems.length > 0 && mcqItems.length > 0) {
+      const targetCoding = Math.min(
+        codingItems.length,
+        Math.max(1, Math.min(requiredCount - 1, Math.floor(requiredCount / 2)))
+      );
+      const targetMcq = Math.min(mcqItems.length, requiredCount - targetCoding);
+      const picked = [...codingItems.slice(0, targetCoding), ...mcqItems.slice(0, targetMcq)];
+      if (picked.length < requiredCount) {
+        const pickedIds = new Set(picked.map((q) => q.id));
+        const remainder = eligiblePool.filter((q) => !pickedIds.has(q.id));
+        picked.push(...remainder.slice(0, requiredCount - picked.length));
+      }
+      selectedQuestions = shufflePool(picked);
+    } else {
+      selectedQuestions = shufflePool(eligiblePool.slice(0, requiredCount));
+    }
+  } else {
+    selectedQuestions = shufflePool(eligiblePool.slice(0, requiredCount));
   }
 
-  // Select the configured number of questions
-  const selectedQuestions = eligiblePool.slice(0, requiredCount);
-
-  // Shuffle the selected array again to randomize display order
-  for (let i = selectedQuestions.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
-    [selectedQuestions[i], selectedQuestions[j]] = [selectedQuestions[j], selectedQuestions[i]];
-  }
-
-  // 9. Create attempt in test_attempts (atomic with double-click race condition protection)
+  // 8. Create attempt in test_attempts (atomic with double-click race condition protection)
   const attemptId = `att-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const randomSeed = crypto.randomBytes(8).toString('hex');
   const durationMinutes = Number(test.duration || 60);
@@ -2824,7 +3637,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     throw insertErr;
   }
 
-  // 8. Freeze assigned questions in attempt_questions table
+  // 9. Freeze assigned questions in attempt_questions table
   for (let idx = 0; idx < selectedQuestions.length; idx++) {
     const q = selectedQuestions[idx];
     const aqId = `aq-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`;
@@ -2835,7 +3648,7 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     });
   }
 
-  // 9. Update presence table with active assessment
+  // 10. Update presence table with active assessment
   await client.execute({
     sql: `UPDATE student_presence
           SET active_assessment_id = ?, session_status = 'IN_ASSESSMENT', current_question_index = 0, total_questions = ?
@@ -2843,25 +3656,47 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
     args: [testId, selectedQuestions.length, studentId],
   });
 
-  // 10. Record activity log
+  // 11. Record activity log
   await recordActivityLogInDb({
     test_id: testId,
     student_id: studentId,
     student_name: student.full_name,
     register_number: student.register_number,
     event_type: 'TEST_STARTED',
-    description: `Candidate started ${test.title} (${ordinalYear(testYear)} Year). Assigned ${selectedQuestions.length} randomized questions.`,
+    description: `Candidate (${studentDept}) started ${test.title} (${ordinalYear(testYear)} Year • ${formatDepartmentLabel(testDept)}). Assigned ${selectedQuestions.length} randomized questions.`,
     metadata: {
       attemptId,
       studentYear,
+      studentDept,
       testYear,
+      testDept,
       assignedQuestionIds: selectedQuestions.map((q) => q.id),
     },
   });
 
-  // 11. Sanitize test cases before returning to frontend
+  // 12. Sanitize test cases and strip MCQ correct_answer before returning to frontend
   const sanitizedQuestions = selectedQuestions.map((q, idx) => ({
-    ...q,
+    id: q.id,
+    test_id: q.test_id,
+    title: q.title,
+    slug: q.slug,
+    description: q.description,
+    year: q.year,
+    question_type: q.question_type,
+    option_a: q.question_type === 'mcq' ? q.option_a : undefined,
+    option_b: q.question_type === 'mcq' ? q.option_b : undefined,
+    option_c: q.question_type === 'mcq' ? q.option_c : undefined,
+    option_d: q.question_type === 'mcq' ? q.option_d : undefined,
+    difficulty: q.difficulty,
+    topic: q.topic,
+    marks: q.marks,
+    initial_code: q.initial_code,
+    starter_code: q.starter_code,
+    input_format: q.input_format,
+    output_format: q.output_format,
+    constraints: q.constraints,
+    time_limit_ms: q.time_limit_ms,
+    memory_limit_kb: q.memory_limit_kb,
     order_index: idx + 1,
     test_cases: (q.test_cases || []).map((tc: any) => ({
       id: tc.id,
@@ -2893,6 +3728,10 @@ export async function startOrGetAssessmentAttempt(testId: string, studentId: str
       duration_minutes: Number(test.duration || 60),
       total_marks: Number(test.total_marks || 100),
       year: testYear,
+      department: testDept,
+      department_label: formatDepartmentLabel(testDept),
+      test_type: testType,
+      question_bank: String(test.question_bank || 'default'),
       question_count: selectedQuestions.length,
       instructions: String(test.instructions || ''),
     },
@@ -2919,13 +3758,14 @@ export async function verifyQuestionForStudentAttempt(
 
   // 2. Fetch question
   const qRes = await client.execute({
-    sql: 'SELECT id, year FROM questions WHERE id = ? LIMIT 1',
+    sql: 'SELECT id, year, test_id FROM questions WHERE id = ? LIMIT 1',
     args: [questionId],
   });
   if (qRes.rows.length === 0) {
     return { valid: false, error: 'Question not found.', code: 404 };
   }
-  const questionYear = Number(qRes.rows[0].year);
+  const questionRow: any = qRes.rows[0];
+  const questionYear = Number(questionRow.year);
 
   // Academic year must match!
   if (questionYear !== studentYear) {
@@ -2936,10 +3776,14 @@ export async function verifyQuestionForStudentAttempt(
     };
   }
 
-  // 3. If attemptId provided, verify attempt ownership, timer deadline, and assigned questions
+  // 3. If attemptId provided, verify attempt ownership, test eligibility (year + department), timer deadline, and assigned questions
   if (attemptId && attemptId !== 'general') {
     const aRes = await client.execute({
-      sql: 'SELECT ta.*, t.duration FROM test_attempts ta LEFT JOIN tests t ON ta.test_id = t.id WHERE ta.id = ? LIMIT 1',
+      sql: `SELECT ta.*, t.duration, t.year as test_year, t.department as test_department,
+                   t.is_archived as test_is_archived, t.status as test_status
+            FROM test_attempts ta
+            LEFT JOIN tests t ON ta.test_id = t.id
+            WHERE ta.id = ? LIMIT 1`,
       args: [attemptId],
     });
 
@@ -2947,55 +3791,75 @@ export async function verifyQuestionForStudentAttempt(
       return { valid: false, error: 'Assessment attempt not found.', code: 404 };
     }
 
-    if (aRes.rows.length > 0) {
-      const att: any = aRes.rows[0];
+    const att: any = aRes.rows[0];
 
-      // Ownership guard
-      if (String(att.student_id) !== studentId) {
+    // Ownership guard
+    if (String(att.student_id) !== studentId) {
+      return {
+        valid: false,
+        error: 'Unauthorized attempt access. Attempt belongs to another candidate.',
+        code: 403,
+      };
+    }
+
+    // Department & year eligibility guard against the attempt's test
+    if (att.test_id) {
+      const eligibility = checkStudentEligibilityForTest(
+        student,
+        {
+          year: att.test_year ?? studentYear,
+          department: att.test_department ?? 'ALL',
+          is_archived: att.test_is_archived ?? 0,
+          status: att.test_status ?? 'live',
+        },
+        { allowDraftOrArchived: true }
+      );
+      if (!eligibility.eligible) {
         return {
           valid: false,
-          error: 'Unauthorized attempt access. Attempt belongs to another candidate.',
-          code: 403,
+          error: eligibility.reason || 'Access denied for this department assessment.',
+          code: eligibility.statusCode || 403,
         };
       }
+    }
 
-      // Status guard: only active attempts can run code or save code
-      const currentStatus = String(att.status || '').toLowerCase();
-      if (currentStatus === 'terminated') {
-        return {
-          valid: false,
-          error: att.termination_reason || 'Assessment attempt has been terminated due to proctoring violations.',
-          code: 403,
-          terminated: true,
-        };
-      }
-      if (
-        currentStatus === 'completed' ||
-        currentStatus === 'submitted' ||
-        currentStatus === 'auto_submitted'
-      ) {
-        return {
-          valid: false,
-          error: 'Assessment attempt has already concluded.',
-          code: 403,
-        };
-      }
+    // Status guard: only active attempts can run code or save code
+    const currentStatus = String(att.status || '').toLowerCase();
+    if (currentStatus === 'terminated') {
+      return {
+        valid: false,
+        error: att.termination_reason || 'Assessment attempt has been terminated due to proctoring violations.',
+        code: 403,
+        terminated: true,
+      };
+    }
+    if (
+      currentStatus === 'completed' ||
+      currentStatus === 'submitted' ||
+      currentStatus === 'auto_submitted' ||
+      currentStatus === 'reset'
+    ) {
+      return {
+        valid: false,
+        error: 'Assessment attempt has already concluded.',
+        code: 403,
+      };
+    }
 
-      // Server-authoritative timer deadline check (with 15s network latency buffer)
-      const durationMin = Number(att.duration || 60);
-      const endsAtMs = att.ends_at
-        ? new Date(att.ends_at).getTime()
-        : new Date(att.start_time).getTime() + durationMin * 60 * 1000;
+    // Server-authoritative timer deadline check (with 15s network latency buffer)
+    const durationMin = Number(att.duration || 60);
+    const endsAtMs = att.ends_at
+      ? new Date(att.ends_at).getTime()
+      : new Date(att.start_time).getTime() + durationMin * 60 * 1000;
 
-      if (Date.now() > endsAtMs + 15000) {
-        // IMPORTANT: NEVER mutate test_attempts status here during code execution/validation!
-        // Assessment finalization is handled exclusively by /api/assessment/submit, /api/exam/submit-test, or admin termination.
-        return {
-          valid: false,
-          error: 'Assessment deadline has expired.',
-          code: 403,
-        };
-      }
+    if (Date.now() > endsAtMs + 15000) {
+      // IMPORTANT: NEVER mutate test_attempts status here during code execution/validation!
+      // Assessment finalization is handled exclusively by /api/assessment/submit, /api/exam/submit-test, or admin termination.
+      return {
+        valid: false,
+        error: 'Assessment deadline has expired.',
+        code: 403,
+      };
     }
 
     const countRes = await client.execute({
@@ -3013,6 +3877,22 @@ export async function verifyQuestionForStudentAttempt(
           valid: false,
           error: 'Question is not assigned to this assessment attempt.',
           code: 403,
+        };
+      }
+    }
+  } else if (questionRow.test_id && String(questionRow.test_id) !== 'bank') {
+    // No attemptId provided, but question is owned by a specific test: enforce test eligibility
+    const tRes = await client.execute({
+      sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1',
+      args: [String(questionRow.test_id)],
+    });
+    if (tRes.rows.length > 0) {
+      const eligibility = checkStudentEligibilityForTest(student, tRes.rows[0] as any);
+      if (!eligibility.eligible) {
+        return {
+          valid: false,
+          error: eligibility.reason || 'Question belongs to another department assessment.',
+          code: eligibility.statusCode || 403,
         };
       }
     }
@@ -3082,7 +3962,32 @@ export async function getActivityLogsFromDb(limit = 50, testId?: string) {
 // -------------------------------------------------------------
 // DASHBOARD STATS & COUNTER MANAGEMENT
 // -------------------------------------------------------------
-export async function getDashboardStatsFromDb(assessmentId: string = 'global') {
+function buildStudentDeptYearSql(
+  alias: string,
+  filters?: { department?: string; year?: number | string }
+): { clauses: string[]; args: any[] } {
+  const clauses: string[] = [];
+  const args: any[] = [];
+  if (filters?.department && filters.department !== 'all' && filters.department !== 'ALL') {
+    const normDept = normalizeDepartment(filters.department);
+    if (normDept === 'AI&DS') {
+      clauses.push(`UPPER(TRIM(${alias}.department)) IN ('AI&DS', 'AIDS')`);
+    } else {
+      clauses.push(`UPPER(TRIM(${alias}.department)) = ?`);
+      args.push(normDept);
+    }
+  }
+  if (filters?.year && filters.year !== 'all' && Number(filters.year) > 0) {
+    clauses.push(`${alias}.year = ?`);
+    args.push(Number(filters.year));
+  }
+  return { clauses, args };
+}
+
+export async function getDashboardStatsFromDb(
+  assessmentId: string = 'global',
+  filters?: { department?: string; year?: number }
+) {
   await initTursoDb();
   const client = getTursoClient();
 
@@ -3106,28 +4011,68 @@ export async function getDashboardStatsFromDb(assessmentId: string = 'global') {
   const resetTimestamp = resetRecord?.completed_count_reset_at ? String(resetRecord.completed_count_reset_at) : null;
   const resetBy = resetRecord?.reset_by ? String(resetRecord.reset_by) : null;
 
+  const { clauses: sClauses, args: sArgs } = buildStudentDeptYearSql('s', filters);
+  const sFilterSql = sClauses.length > 0 ? ` AND ${sClauses.join(' AND ')}` : '';
+
   // 2. Build completion counter query:
   // If resetTimestamp exists: count ONLY completed attempts completed strictly AFTER the reset timestamp
-  let completedCountSql = "SELECT COUNT(*) as count FROM test_attempts WHERE (status = 'completed' OR status = 'submitted' OR status = 'auto_submitted')";
-  const completedCountArgs: any[] = [];
+  let completedCountSql = `SELECT COUNT(*) as count
+                           FROM test_attempts ta
+                           INNER JOIN students s ON ta.student_id = s.id
+                           WHERE (ta.status = 'completed' OR ta.status = 'submitted' OR ta.status = 'auto_submitted')${sFilterSql}`;
+  const completedCountArgs: any[] = [...sArgs];
 
   if (resetTimestamp) {
-    completedCountSql += " AND ((end_time IS NOT NULL AND end_time > ?) OR (end_time IS NULL AND created_at > ?))";
+    completedCountSql += " AND ((ta.end_time IS NOT NULL AND ta.end_time > ?) OR (ta.end_time IS NULL AND ta.created_at > ?))";
     completedCountArgs.push(resetTimestamp, resetTimestamp);
   }
 
   const [studentsRes, presenceRes, attemptsRes, allAttemptsRes, violationsRes, terminatedRes] = await Promise.all([
-    client.execute("SELECT COUNT(*) as count FROM students WHERE (account_deleted = 0 OR account_deleted IS NULL) AND (is_archived = 0 OR is_archived IS NULL) AND (status != 'archived' OR status IS NULL)"),
+    client.execute({
+      sql: `SELECT COUNT(*) as count FROM students s
+            WHERE (s.account_deleted = 0 OR s.account_deleted IS NULL)
+              AND (s.is_archived = 0 OR s.is_archived IS NULL)
+              AND (s.status != 'archived' OR s.status IS NULL)${sFilterSql}`,
+      args: sArgs,
+    }),
     getPresenceListFromDb(),
     client.execute({ sql: completedCountSql, args: completedCountArgs }),
-    client.execute("SELECT COUNT(*) as count FROM test_attempts WHERE (status = 'completed' OR status = 'submitted' OR status = 'auto_submitted')"),
-    client.execute('SELECT SUM(violation_count) as total_violations FROM student_presence'),
-    client.execute("SELECT COUNT(*) as count FROM test_attempts WHERE status = 'terminated'"),
+    client.execute({
+      sql: `SELECT COUNT(*) as count
+            FROM test_attempts ta
+            INNER JOIN students s ON ta.student_id = s.id
+            WHERE (ta.status = 'completed' OR ta.status = 'submitted' OR ta.status = 'auto_submitted')${sFilterSql}`,
+      args: sArgs,
+    }),
+    client.execute({
+      sql: `SELECT SUM(sp.violation_count) as total_violations
+            FROM student_presence sp
+            INNER JOIN students s ON sp.student_id = s.id
+            WHERE 1=1${sFilterSql}`,
+      args: sArgs,
+    }),
+    client.execute({
+      sql: `SELECT COUNT(*) as count
+            FROM test_attempts ta
+            INNER JOIN students s ON ta.student_id = s.id
+            WHERE ta.status = 'terminated'${sFilterSql}`,
+      args: sArgs,
+    }),
   ]);
 
+  const filteredPresence = presenceRes.filter((p) => {
+    if (filters?.department && filters.department !== 'all' && filters.department !== 'ALL') {
+      if (normalizeDepartment(p.department) !== normalizeDepartment(filters.department)) return false;
+    }
+    if (filters?.year && Number(filters.year) > 0 && Number(p.year) !== Number(filters.year)) {
+      return false;
+    }
+    return true;
+  });
+
   const totalStudents = Number(studentsRes.rows[0]?.count || 0);
-  const onlineCount = presenceRes.filter((p) => p.session_status === 'ONLINE' || p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING').length;
-  const inAssessmentCount = presenceRes.filter((p) => p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING').length;
+  const onlineCount = filteredPresence.filter((p) => p.session_status === 'ONLINE' || p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING').length;
+  const inAssessmentCount = filteredPresence.filter((p) => p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING').length;
   const completedAttempts = Number(attemptsRes.rows[0]?.count || 0);
   const allTimeCompletedAttempts = Number(allAttemptsRes.rows[0]?.count || 0);
   const totalViolations = Number(violationsRes.rows[0]?.total_violations || 0);
@@ -3232,25 +4177,31 @@ export async function restoreCompletedCountInDb(
 // -------------------------------------------------------------
 // DASHBOARD DRILL-DOWN QUERIES (ACTUAL DB RECORDS)
 // -------------------------------------------------------------
-export async function getDashboardDrilldownFromDb(category: string) {
+export async function getDashboardDrilldownFromDb(
+  category: string,
+  filters?: { department?: string; year?: number }
+) {
   await initTursoDb();
   const client = getTursoClient();
+  const { clauses: sClauses, args: sArgs } = buildStudentDeptYearSql('s', filters);
+  const sFilterSql = sClauses.length > 0 ? ` AND ${sClauses.join(' AND ')}` : '';
 
   switch (category) {
     case 'students':
     case 'totalStudents': {
       // TOTAL STUDENTS: Show actual student records from Turso
-      const res = await client.execute(`
-        SELECT s.id, s.full_name, s.register_number, s.email, s.department, s.year, s.section,
-               s.status, s.created_at,
-               (SELECT COUNT(*) FROM test_attempts WHERE student_id = s.id) as attempts_count,
-               (SELECT MAX(created_at) FROM test_attempts WHERE student_id = s.id) as last_attempt_at
-        FROM students s
-        WHERE (s.account_deleted = 0 OR s.account_deleted IS NULL)
-          AND (s.is_archived = 0 OR s.is_archived IS NULL)
-          AND (s.status != 'archived' OR s.status IS NULL)
-        ORDER BY s.full_name ASC
-      `);
+      const res = await client.execute({
+        sql: `SELECT s.id, s.full_name, s.register_number, s.email, s.department, s.year, s.section,
+                     s.status, s.created_at,
+                     (SELECT COUNT(*) FROM test_attempts WHERE student_id = s.id) as attempts_count,
+                     (SELECT MAX(created_at) FROM test_attempts WHERE student_id = s.id) as last_attempt_at
+              FROM students s
+              WHERE (s.account_deleted = 0 OR s.account_deleted IS NULL)
+                AND (s.is_archived = 0 OR s.is_archived IS NULL)
+                AND (s.status != 'archived' OR s.status IS NULL)${sFilterSql}
+              ORDER BY s.full_name ASC`,
+        args: sArgs,
+      });
       return res.rows.map((r: any) => ({
         id: String(r.id),
         name: String(r.full_name || 'Candidate'),
@@ -3272,7 +4223,14 @@ export async function getDashboardDrilldownFromDb(category: string) {
       // ONLINE NOW: Show students whose latest heartbeat indicates they are online
       const presenceList = await getPresenceListFromDb();
       return presenceList
-        .filter((p) => p.session_status === 'ONLINE' || p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING')
+        .filter((p) => {
+          if (!(p.session_status === 'ONLINE' || p.session_status === 'IN_ASSESSMENT' || p.session_status === 'WARNING')) return false;
+          if (filters?.department && filters.department !== 'all' && filters.department !== 'ALL') {
+            if (normalizeDepartment(p.department) !== normalizeDepartment(filters.department)) return false;
+          }
+          if (filters?.year && Number(filters.year) > 0 && Number(p.year) !== Number(filters.year)) return false;
+          return true;
+        })
         .map((p) => ({
           student_id: p.student_id,
           id: p.student_id,
@@ -3295,19 +4253,20 @@ export async function getDashboardDrilldownFromDb(category: string) {
     case 'in_assessment':
     case 'inAssessmentCount': {
       // IN ASSESSMENT: Show students with currently active assessment attempts
-      const res = await client.execute(`
-        SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.status,
-               ta.tab_switches, ta.fullscreen_exits, ta.violation_count,
-               s.full_name as student_name, s.register_number, s.department, s.year,
-               t.title as test_title, t.code as test_code, t.duration as test_duration,
-               sp.current_question_index, sp.last_seen
-        FROM test_attempts ta
-        INNER JOIN students s ON ta.student_id = s.id
-        LEFT JOIN tests t ON ta.test_id = t.id
-        LEFT JOIN student_presence sp ON ta.student_id = sp.student_id
-        WHERE ta.status = 'in_progress' OR ta.status = 'not_started'
-        ORDER BY ta.start_time DESC
-      `);
+      const res = await client.execute({
+        sql: `SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.status,
+                     ta.tab_switches, ta.fullscreen_exits, ta.violation_count,
+                     s.full_name as student_name, s.register_number, s.department, s.year,
+                     t.title as test_title, t.code as test_code, t.duration as test_duration,
+                     sp.current_question_index, sp.last_seen
+              FROM test_attempts ta
+              INNER JOIN students s ON ta.student_id = s.id
+              LEFT JOIN tests t ON ta.test_id = t.id
+              LEFT JOIN student_presence sp ON ta.student_id = sp.student_id
+              WHERE (ta.status = 'in_progress' OR ta.status = 'not_started')${sFilterSql}
+              ORDER BY ta.start_time DESC`,
+        args: sArgs,
+      });
       return res.rows.map((r: any) => ({
         id: String(r.student_id),
         attempt_id: String(r.attempt_id),
@@ -3335,18 +4294,19 @@ export async function getDashboardDrilldownFromDb(category: string) {
     case 'completed':
     case 'completedAttempts': {
       // COMPLETED: Show students/attempts that have actually completed assessments
-      const res = await client.execute(`
-        SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.end_time,
-               ta.score, ta.max_score, ta.percentage, ta.status,
-               ta.tab_switches, ta.fullscreen_exits, ta.time_taken_seconds, ta.completion_rank,
-               s.full_name as student_name, s.register_number, s.department, s.year,
-               t.title as test_title, t.code as test_code, t.passing_marks
-        FROM test_attempts ta
-        INNER JOIN students s ON ta.student_id = s.id
-        LEFT JOIN tests t ON ta.test_id = t.id
-        WHERE ta.status IN ('completed', 'submitted', 'auto_submitted')
-        ORDER BY ta.end_time DESC
-      `);
+      const res = await client.execute({
+        sql: `SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.end_time,
+                     ta.score, ta.max_score, ta.percentage, ta.status,
+                     ta.tab_switches, ta.fullscreen_exits, ta.time_taken_seconds, ta.completion_rank,
+                     s.full_name as student_name, s.register_number, s.department, s.year,
+                     t.title as test_title, t.code as test_code, t.passing_marks
+              FROM test_attempts ta
+              INNER JOIN students s ON ta.student_id = s.id
+              LEFT JOIN tests t ON ta.test_id = t.id
+              WHERE ta.status IN ('completed', 'submitted', 'auto_submitted')${sFilterSql}
+              ORDER BY ta.end_time DESC`,
+        args: sArgs,
+      });
       return res.rows.map((r: any) => ({
         id: String(r.student_id),
         attempt_id: String(r.attempt_id),
@@ -3359,9 +4319,9 @@ export async function getDashboardDrilldownFromDb(category: string) {
         year: Number(r.year || 2),
         assessment_title: String(r.test_title || 'Examination'),
         test_code: r.test_code ? String(r.test_code) : '',
-        score: Number(r.score || 0),
+        score: roundScore(r.score || 0),
         max_score: Number(r.max_score || 100),
-        percentage: Number(r.percentage || (r.max_score ? Math.round((Number(r.score || 0) / Number(r.max_score)) * 100) : 0)),
+        percentage: Number(r.percentage || (r.max_score ? Math.round((roundScore(r.score || 0) / Number(r.max_score)) * 100) : 0)),
         status: String(r.status),
         completed_at: String(r.end_time || ''),
         time_taken_seconds: Number(r.time_taken_seconds || 0),
@@ -3374,34 +4334,36 @@ export async function getDashboardDrilldownFromDb(category: string) {
     case 'violations':
     case 'totalViolations': {
       // VIOLATIONS: Show the actual security/proctoring violations recorded in database
-      // Fields: Student Name, Roll Number, Department, Year, Assessment, Violation Type, Timestamp, Question, Warning count, Total events
-      const res = await client.execute(`
-        SELECT al.id as log_id, al.student_id, al.student_name, al.register_number,
-               al.test_id, al.event_type, al.description, al.metadata, al.timestamp,
-               s.department, s.year, s.full_name as db_student_name,
-               t.title as test_title,
-               sp.violation_count as current_warning_count,
-               (
-                 SELECT COUNT(*) FROM activity_logs sub 
-                 WHERE (sub.student_id = al.student_id OR sub.register_number = al.register_number)
-                   AND (
-                     sub.event_type IN ('TAB_SWITCH', 'FULLSCREEN_EXIT', 'COPY', 'PASTE', 'CUT', 'WINDOW_BLUR', 'WARNING_TRIGGERED', 'DEVTOOLS_OPEN', 'RIGHT_CLICK')
-                     OR sub.event_type LIKE '%VIOLATION%'
-                     OR sub.event_type LIKE '%TAB%'
-                     OR sub.event_type LIKE '%FULLSCREEN%'
-                   )
-               ) as student_total_events
-        FROM activity_logs al
-        LEFT JOIN students s ON (al.student_id = s.id OR al.register_number = s.register_number)
-        LEFT JOIN tests t ON al.test_id = t.id
-        LEFT JOIN student_presence sp ON (al.student_id = sp.student_id OR al.register_number = sp.register_number)
-        WHERE al.event_type IN ('TAB_SWITCH', 'FULLSCREEN_EXIT', 'COPY', 'PASTE', 'CUT', 'WINDOW_BLUR', 'WARNING_TRIGGERED', 'DEVTOOLS_OPEN', 'RIGHT_CLICK')
-           OR al.event_type LIKE '%VIOLATION%'
-           OR al.event_type LIKE '%TAB%'
-           OR al.event_type LIKE '%FULLSCREEN%'
-        ORDER BY al.timestamp DESC
-        LIMIT 200
-      `);
+      const res = await client.execute({
+        sql: `SELECT al.id as log_id, al.student_id, al.student_name, al.register_number,
+                     al.test_id, al.event_type, al.description, al.metadata, al.timestamp,
+                     s.department, s.year, s.full_name as db_student_name,
+                     t.title as test_title,
+                     sp.violation_count as current_warning_count,
+                     (
+                       SELECT COUNT(*) FROM activity_logs sub 
+                       WHERE (sub.student_id = al.student_id OR sub.register_number = al.register_number)
+                         AND (
+                           sub.event_type IN ('TAB_SWITCH', 'FULLSCREEN_EXIT', 'COPY', 'PASTE', 'CUT', 'WINDOW_BLUR', 'WARNING_TRIGGERED', 'DEVTOOLS_OPEN', 'RIGHT_CLICK')
+                           OR sub.event_type LIKE '%VIOLATION%'
+                           OR sub.event_type LIKE '%TAB%'
+                           OR sub.event_type LIKE '%FULLSCREEN%'
+                         )
+                     ) as student_total_events
+              FROM activity_logs al
+              LEFT JOIN students s ON (al.student_id = s.id OR al.register_number = s.register_number)
+              LEFT JOIN tests t ON al.test_id = t.id
+              LEFT JOIN student_presence sp ON (al.student_id = sp.student_id OR al.register_number = sp.register_number)
+              WHERE (
+                al.event_type IN ('TAB_SWITCH', 'FULLSCREEN_EXIT', 'COPY', 'PASTE', 'CUT', 'WINDOW_BLUR', 'WARNING_TRIGGERED', 'DEVTOOLS_OPEN', 'RIGHT_CLICK')
+                OR al.event_type LIKE '%VIOLATION%'
+                OR al.event_type LIKE '%TAB%'
+                OR al.event_type LIKE '%FULLSCREEN%'
+              )${sFilterSql}
+              ORDER BY al.timestamp DESC
+              LIMIT 200`,
+        args: sArgs,
+      });
 
       return res.rows.map((r: any) => {
         let meta: any = {};
@@ -3442,18 +4404,19 @@ export async function getDashboardDrilldownFromDb(category: string) {
 
     case 'terminated': {
       // TERMINATED: Show students with terminated attempts
-      const res = await client.execute(`
-        SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.end_time,
-               ta.score, ta.max_score, ta.status, ta.tab_switches, ta.fullscreen_exits,
-               ta.violation_count, ta.termination_reason, ta.terminated_at,
-               s.full_name as student_name, s.register_number, s.department, s.year,
-               t.title as test_title
-        FROM test_attempts ta
-        INNER JOIN students s ON ta.student_id = s.id
-        LEFT JOIN tests t ON ta.test_id = t.id
-        WHERE ta.status = 'terminated'
-        ORDER BY ta.terminated_at DESC, ta.start_time DESC
-      `);
+      const res = await client.execute({
+        sql: `SELECT ta.id as attempt_id, ta.test_id, ta.student_id, ta.start_time, ta.end_time,
+                     ta.score, ta.max_score, ta.status, ta.tab_switches, ta.fullscreen_exits,
+                     ta.violation_count, ta.termination_reason, ta.terminated_at,
+                     s.full_name as student_name, s.register_number, s.department, s.year,
+                     t.title as test_title
+              FROM test_attempts ta
+              INNER JOIN students s ON ta.student_id = s.id
+              LEFT JOIN tests t ON ta.test_id = t.id
+              WHERE ta.status = 'terminated'${sFilterSql}
+              ORDER BY ta.terminated_at DESC, ta.start_time DESC`,
+        args: sArgs,
+      });
       return res.rows.map((r: any) => ({
         id: String(r.student_id),
         attempt_id: String(r.attempt_id),
@@ -3485,10 +4448,11 @@ export async function getDashboardDrilldownFromDb(category: string) {
 export async function recordCodeExecutionInDb(data: {
   id?: string;
   student_id: string;
-  attempt_id?: string;
-  question_id?: string;
+  attempt_id?: string | null;
+  question_id?: string | null;
   source_code: string;
   language?: string;
+  language_id?: number | null;
   execution_status: string;
   execution_number?: number;
   test_cases_passed?: number;
@@ -3520,8 +4484,8 @@ export async function recordCodeExecutionInDb(data: {
   }
 
   await client.execute({
-    sql: `INSERT INTO code_executions (id, student_id, attempt_id, question_id, source_code, language, execution_status, execution_number, test_cases_passed, test_cases_failed, execution_time, memory_used, stdout, stderr, compile_output, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO code_executions (id, student_id, attempt_id, question_id, source_code, language, language_id, execution_status, execution_number, test_cases_passed, test_cases_failed, execution_time, memory_used, stdout, stderr, compile_output, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       execId,
       data.student_id,
@@ -3529,6 +4493,7 @@ export async function recordCodeExecutionInDb(data: {
       data.question_id || null,
       data.source_code,
       data.language || 'python',
+      data.language_id ?? null,
       data.execution_status,
       execNum,
       data.test_cases_passed || 0,
@@ -3572,7 +4537,12 @@ export async function finalizeAssessmentAttemptInDb(params: {
     err.status = 403;
     throw err;
   }
-  const targetTestId = attempt.test_id || params.testId;
+  const targetTestId = String(attempt.test_id || params.testId || '');
+  if (params.testId && String(attempt.test_id) !== String(params.testId)) {
+    const err: any = new Error('Attempt does not belong to the specified assessment.');
+    err.status = 403;
+    throw err;
+  }
 
   if (attempt.status === 'terminated') {
     const err: any = new Error(attempt.termination_reason || 'Assessment attempt has been terminated due to proctoring violations.');
@@ -3581,18 +4551,29 @@ export async function finalizeAssessmentAttemptInDb(params: {
     throw err;
   }
 
-  // 2. Fetch test
-  const tRes = await client.execute({
-    sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1',
-    args: [targetTestId],
-  });
+  // 2. Fetch test & student from DB and verify eligibility
+  const [tRes, sCheckRes] = await Promise.all([
+    client.execute({ sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1', args: [targetTestId] }),
+    client.execute({ sql: 'SELECT id, department, year, full_name, register_number FROM students WHERE id = ? LIMIT 1', args: [studentId] }),
+  ]);
   const test: any = tRes.rows[0] || {};
+  const dbStudent: any = sCheckRes.rows[0];
+  if (dbStudent && tRes.rows.length > 0) {
+    const elig = checkStudentEligibilityForTest(dbStudent, test, { allowDraftOrArchived: true });
+    if (!elig.eligible) {
+      const err: any = new Error(elig.reason || 'Access denied for this assessment.');
+      err.status = elig.statusCode || 403;
+      throw err;
+    }
+  }
+
   const totalMarks = Number(test.total_marks || 100);
   const passingMarks = Number(test.passing_marks !== undefined ? test.passing_marks : 40);
 
-  // 3. Fetch assigned questions from frozen attempt_questions
+  // 3. Fetch assigned questions from frozen attempt_questions (including MCQ fields if test_type = 'both')
   const aqRes = await client.execute({
-    sql: `SELECT aq.question_id, aq.question_order, q.title, q.topic, q.difficulty, q.marks, q.test_cases
+    sql: `SELECT aq.question_id, aq.question_order, q.title, q.description, q.topic, q.difficulty, q.marks, q.test_cases,
+                 q.question_type, q.correct_answer
           FROM attempt_questions aq
           JOIN questions q ON aq.question_id = q.id
           WHERE aq.attempt_id = ?
@@ -3601,24 +4582,41 @@ export async function finalizeAssessmentAttemptInDb(params: {
   });
 
   const assignedQuestions = aqRes.rows;
+  let parsedAnswers: Record<string, any> = {};
+  if (attempt.answers) {
+    try {
+      parsedAnswers = JSON.parse(String(attempt.answers));
+    } catch {}
+  }
 
   // Enforce all questions answered before manual submission (Requirement 1)
   if (!isAutoSubmit && assignedQuestions.length > 0) {
     let answeredCount = 0;
     for (const row of assignedQuestions) {
       const qId = String(row.question_id);
-      const subRes = await client.execute({
-        sql: `SELECT id FROM submissions WHERE (attempt_id = ? OR student_id = ?) AND question_id = ? LIMIT 1`,
-        args: [attemptId, studentId, qId],
-      });
-      let hasAns = subRes.rows.length > 0;
-      if (!hasAns && attempt.answers) {
-        try {
-          const ans = JSON.parse(String(attempt.answers));
-          if (ans[qId] && (typeof ans[qId] === 'string' ? ans[qId].trim() : ans[qId].code?.trim())) {
+      const qType = row.question_type ? String(row.question_type).toLowerCase() : 'coding';
+      let hasAns = false;
+
+      if (qType === 'mcq') {
+        const ansObj = parsedAnswers[qId];
+        const choice = typeof ansObj === 'object' && ansObj?.selected_option
+          ? ansObj.selected_option
+          : typeof ansObj === 'string'
+          ? ansObj
+          : '';
+        hasAns = Boolean(choice && String(choice).trim());
+      } else {
+        const subRes = await client.execute({
+          sql: `SELECT id FROM submissions WHERE attempt_id = ? AND student_id = ? AND question_id = ? LIMIT 1`,
+          args: [attemptId, studentId, qId],
+        });
+        hasAns = subRes.rows.length > 0;
+        if (!hasAns && parsedAnswers[qId]) {
+          const val = parsedAnswers[qId];
+          if (typeof val === 'string' ? val.trim() : val?.code?.trim()) {
             hasAns = true;
           }
-        } catch {}
+        }
       }
       if (hasAns) answeredCount++;
     }
@@ -3632,16 +4630,76 @@ export async function finalizeAssessmentAttemptInDb(params: {
     }
   }
 
-  // 4. Calculate score per assigned question from Turso submissions table (server-authoritative)
+  // 4. Calculate score per assigned question (coding from submissions, mcq from attempt.answers)
   let computedTotalScore = 0;
   const questionResults = [];
+  const nowIso = new Date().toISOString();
 
   for (const row of assignedQuestions) {
     const qId = String(row.question_id);
-    const qMarks = Number(row.marks || 25);
+    const qType = row.question_type ? String(row.question_type).toLowerCase() : 'coding';
+    const qMarks = Number(row.marks || (qType === 'mcq' ? 2 : 25));
     const qTitle = String(row.title || 'Question');
     const qTopic = String(row.topic || 'Algorithms');
     const qDiff = String(row.difficulty || 'Easy');
+
+    if (qType === 'mcq') {
+      const correctAns = String(row.correct_answer || '').toUpperCase().trim();
+      const ansObj = parsedAnswers[qId];
+      const studentChoice =
+        typeof ansObj === 'object' && ansObj?.selected_option
+          ? String(ansObj.selected_option).toUpperCase().trim()
+          : typeof ansObj === 'string'
+          ? ansObj.toUpperCase().trim()
+          : null;
+      const isAnswered = Boolean(studentChoice);
+      const isCorrect = isAnswered && studentChoice === correctAns;
+      const earned = isCorrect ? roundScore(qMarks) : 0;
+      computedTotalScore = roundScore(computedTotalScore + earned);
+
+      // Persist authoritative MCQ submission record
+      const subId = `mcqsub-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      await client.execute({
+        sql: `INSERT INTO mcq_submissions (
+          id, attempt_id, test_id, student_id, question_id, selected_option,
+          correct_answer, is_correct, marks_awarded, answered_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          subId,
+          attemptId,
+          targetTestId,
+          studentId,
+          qId,
+          studentChoice || null,
+          correctAns,
+          isCorrect ? 1 : 0,
+          earned,
+          ansObj?.updated_at || nowIso,
+          nowIso,
+        ],
+      });
+
+      questionResults.push({
+        question_id: qId,
+        question_order: Number(row.question_order),
+        question_type: 'mcq',
+        title: qTitle,
+        question_text: String(row.description || qTitle),
+        topic: qTopic,
+        difficulty: qDiff,
+        marks: qMarks,
+        max_marks: qMarks,
+        score: earned,
+        marks_awarded: earned,
+        selected_option: studentChoice || null,
+        correct_answer: correctAns,
+        is_correct: isCorrect,
+        status: !isAnswered ? 'Unattempted' : isCorrect ? 'Accepted' : 'Incorrect',
+        is_passed: isCorrect,
+      });
+      continue;
+    }
+
     const testCases = row.test_cases ? JSON.parse(String(row.test_cases)) : [];
 
     // Highest score submission made in THIS attempt only; submissions from other
@@ -3655,11 +4713,12 @@ export async function finalizeAssessmentAttemptInDb(params: {
 
     if (subRes.rows.length > 0) {
       const sub: any = subRes.rows[0];
-      const earned = Math.min(qMarks, Number(sub.score || 0));
-      computedTotalScore += earned;
+      const earned = roundScore(Math.min(qMarks, Number(sub.score || 0)));
+      computedTotalScore = roundScore(computedTotalScore + earned);
       questionResults.push({
         question_id: qId,
         question_order: Number(row.question_order),
+        question_type: 'coding',
         title: qTitle,
         topic: qTopic,
         difficulty: qDiff,
@@ -3674,6 +4733,7 @@ export async function finalizeAssessmentAttemptInDb(params: {
       questionResults.push({
         question_id: qId,
         question_order: Number(row.question_order),
+        question_type: 'coding',
         title: qTitle,
         topic: qTopic,
         difficulty: qDiff,
@@ -3686,6 +4746,8 @@ export async function finalizeAssessmentAttemptInDb(params: {
       });
     }
   }
+
+  computedTotalScore = roundScore(computedTotalScore);
 
   // 5. Server-side percentage and pass/fail
   const percentage = totalMarks > 0 ? Math.round((computedTotalScore / totalMarks) * 100) : 0;
@@ -3796,16 +4858,35 @@ export async function getStudentAssessmentResultFromDb(testId: string, studentId
   await initTursoDb();
   const client = getTursoClient();
 
-  // Find attempt for this student and test
+  // First check student and test eligibility (authoritative DB source of truth)
+  const [stuRes, testRes] = await Promise.all([
+    client.execute({ sql: 'SELECT id, year, department FROM students WHERE id = ? LIMIT 1', args: [studentId] }),
+    client.execute({ sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1', args: [testId] }),
+  ]);
+  if (testRes.rows.length === 0) {
+    return null;
+  }
+  if (stuRes.rows.length > 0) {
+    const elig = checkStudentEligibilityForTest(stuRes.rows[0] as any, testRes.rows[0] as any, {
+      allowDraftOrArchived: true,
+    });
+    if (!elig.eligible) {
+      const err: any = new Error(elig.reason || 'Access denied for this assessment result.');
+      err.status = elig.statusCode || 403;
+      throw err;
+    }
+  }
+
+  // Find attempt for this student and test (excluding reset attempts)
   const attRes = await client.execute({
     sql: `SELECT ta.*, t.title as test_title, t.description as test_description, t.duration as test_duration,
                  t.total_marks as test_total_marks, t.passing_marks as test_passing_marks, t.year as test_year,
-                 t.test_type,
+                 t.department as test_department, t.test_type,
                  s.register_number, s.full_name, s.department, s.year as student_year
           FROM test_attempts ta
           JOIN tests t ON ta.test_id = t.id
           JOIN students s ON ta.student_id = s.id
-          WHERE ta.student_id = ? AND ta.test_id = ?
+          WHERE ta.student_id = ? AND ta.test_id = ? AND ta.status != 'reset'
           ORDER BY ta.created_at DESC LIMIT 1`,
     args: [studentId, testId],
   });
@@ -3819,7 +4900,7 @@ export async function getStudentAssessmentResultFromDb(testId: string, studentId
 
   const totalMarks = Number(att.test_total_marks || att.max_score || 100);
   const passingMarks = Number(att.test_passing_marks !== undefined ? att.test_passing_marks : 40);
-  const score = Number(att.score || 0);
+  const score = roundScore(att.score || 0);
   const percentage = att.percentage !== undefined && att.percentage !== null
     ? Number(att.percentage)
     : totalMarks > 0 ? Math.round((score / totalMarks) * 100) : 0;
@@ -3829,17 +4910,24 @@ export async function getStudentAssessmentResultFromDb(testId: string, studentId
     timeTakenSeconds = Math.max(1, Math.floor((new Date(att.end_time).getTime() - new Date(att.start_time).getTime()) / 1000));
   }
 
-  let questions = [];
+  let questions: any[] = [];
   if (att.question_results) {
     try {
-      questions = JSON.parse(String(att.question_results));
+      const parsed = JSON.parse(String(att.question_results));
+      if (Array.isArray(parsed)) {
+        questions = parsed.map((q: any) =>
+          q && typeof q === 'object' && q.score !== undefined
+            ? { ...q, score: roundScore(q.score) }
+            : q
+        );
+      }
     } catch {}
   }
 
   // If question_results was empty, query attempt_questions joined with questions
   if (questions.length === 0) {
     const aqRes = await client.execute({
-      sql: `SELECT aq.question_order, q.id as question_id, q.title, q.topic, q.difficulty, q.marks
+      sql: `SELECT aq.question_order, q.id as question_id, q.title, q.topic, q.difficulty, q.marks, q.question_type
             FROM attempt_questions aq
             JOIN questions q ON aq.question_id = q.id
             WHERE aq.attempt_id = ?
@@ -3849,6 +4937,7 @@ export async function getStudentAssessmentResultFromDb(testId: string, studentId
     questions = aqRes.rows.map((q: any) => ({
       question_id: String(q.question_id),
       question_order: Number(q.question_order),
+      question_type: q.question_type ? String(q.question_type) : 'coding',
       title: String(q.title),
       topic: String(q.topic || 'Algorithms'),
       difficulty: String(q.difficulty || 'Easy'),
@@ -3862,7 +4951,8 @@ export async function getStudentAssessmentResultFromDb(testId: string, studentId
     attempt_id: String(att.id),
     test_id: String(att.test_id),
     test_title: String(att.test_title),
-    test_type: String(att.test_type || (att.max_score === 60 ? 'mcq' : 'coding')),
+    test_department: normalizeDepartment(att.test_department),
+    test_type: normalizeTestType(att.test_type || (att.max_score === 60 ? 'mcq' : 'coding')),
     student_id: String(att.student_id),
     register_number: String(att.register_number),
     full_name: String(att.full_name),
@@ -4226,11 +5316,13 @@ export async function fetchAttemptReportsFromDb(studentId?: string) {
       s.year,
       s.email,
       t.title as test_title,
-      t.duration as test_duration
+      t.duration as test_duration,
+      t.department as test_department,
+      t.test_type as test_type
     FROM test_attempts ta
     LEFT JOIN students s ON ta.student_id = s.id
     LEFT JOIN tests t ON ta.test_id = t.id
-    ${studentId ? 'WHERE ta.student_id = ?' : ''}
+    WHERE ta.status != 'reset'${studentId ? ' AND ta.student_id = ?' : ''}
     ORDER BY ta.created_at DESC
   `;
 
@@ -4278,6 +5370,8 @@ export async function fetchAttemptReportsFromDb(studentId?: string) {
       },
       tests: {
         title: r.test_title ? String(r.test_title) : 'Python Assessment',
+        department: normalizeDepartment(r.test_department || 'ALL'),
+        test_type: normalizeTestType(r.test_type || 'coding'),
       },
     };
   });
@@ -4799,6 +5893,8 @@ export async function createMcqAssessmentInDb(data: {
   description?: string;
   instructions?: string;
   year: number;
+  department?: string;
+  question_bank?: string;
   duration_minutes?: number;
   question_count?: number;
   marks_per_question?: number;
@@ -4820,6 +5916,14 @@ export async function createMcqAssessmentInDb(data: {
     throw new Error('Academic year must be 1, 2, 3 or 4 (1st to 4th Year).');
   }
 
+  const department = normalizeDepartment(data.department ?? 'ALL');
+  if (!isValidTestDepartment(department)) {
+    throw new Error('Department must be CSE, AI&DS, CSBS, or ALL (All Departments).');
+  }
+  const questionBank = String(
+    data.question_bank || (data.import_id ? `import:${data.import_id}` : 'mcq_bank')
+  ).trim();
+
   const duration = Number(data.duration_minutes || 60);
   const qCount = Number(data.question_count || 30);
   const marksPerQ = Number(data.marks_per_question || 2);
@@ -4831,19 +5935,20 @@ export async function createMcqAssessmentInDb(data: {
 
   let code = (data.code || '').trim().toUpperCase();
   if (!code) {
-    code = `JIT-Y${testYear}-MCQ-${Math.floor(1000 + Math.random() * 9000)}`;
+    const deptCode = department === 'ALL' ? 'ALL' : department.replace(/[^A-Z0-9]/g, '');
+    code = `JIT-Y${testYear}-${deptCode}-MCQ-${Math.floor(1000 + Math.random() * 9000)}`;
   }
 
   await client.execute({
     sql: `INSERT INTO tests (
       id, title, description, code, instructions, duration, total_marks,
-      passing_marks, start_time, end_time, status, year, question_count,
+      passing_marks, start_time, end_time, status, year, department, question_bank, question_count,
       test_type, is_archived, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcq', 0, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcq', 0, ?, ?)`,
     args: [
       testId,
       title,
-      data.description ? data.description.trim() : `MCQ Assessment for Year ${testYear} students.`,
+      data.description ? data.description.trim() : `MCQ Assessment for Year ${testYear} (${formatDepartmentLabel(department)}) students.`,
       code,
       data.instructions || 'Select the correct option for each question. Answers are saved automatically.',
       duration,
@@ -4853,19 +5958,23 @@ export async function createMcqAssessmentInDb(data: {
       data.end_time || null,
       data.status || 'published',
       testYear,
+      department,
+      questionBank,
       qCount,
       now,
       now,
     ],
   });
 
-  // Attach questions to this test if provided
+  // Link questions to this test via test_questions (NEVER overwrite questions.test_id in the bank)
   if (Array.isArray(data.question_ids) && data.question_ids.length > 0) {
     for (let i = 0; i < data.question_ids.length; i++) {
       const qId = data.question_ids[i];
+      const tqId = `tq-${testId}-${i}-${Math.random().toString(36).substring(2, 6)}`;
       await client.execute({
-        sql: 'UPDATE questions SET test_id = ? WHERE id = ?',
-        args: [testId, qId],
+        sql: `INSERT OR IGNORE INTO test_questions (id, test_id, question_id, order_index, created_at)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [tqId, testId, qId, i, now],
       });
     }
   }
@@ -4875,6 +5984,9 @@ export async function createMcqAssessmentInDb(data: {
     title,
     code,
     year: testYear,
+    department,
+    department_label: formatDepartmentLabel(department),
+    question_bank: questionBank,
     duration,
     question_count: qCount,
     total_marks: totalMarks,
@@ -4884,44 +5996,60 @@ export async function createMcqAssessmentInDb(data: {
   };
 }
 
-export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: string) {
+export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: string, sessionVersion?: number) {
   await initTursoDb();
   const client = getTursoClient();
 
-  // 1. Fetch test
+  // 1. Validate authenticated student from Turso DB (authoritative source of truth)
+  const validation = await validateStudentAccountAndSession(studentId, sessionVersion);
+  if (!validation.valid || !validation.student) {
+    const err: any = new Error(validation.message || 'Student not found or inactive.');
+    err.status = validation.code || 401;
+    throw err;
+  }
+  const student: any = validation.student;
+
+  // 2. Fetch test
   const testRes = await client.execute({
-    sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1',
+    sql: 'SELECT * FROM tests WHERE id = ? AND is_archived = 0 LIMIT 1',
     args: [testId],
   });
   if (testRes.rows.length === 0) {
-    const err: any = new Error('Assessment not found.');
+    const err: any = new Error('Assessment not found or has been archived.');
     err.status = 404;
     throw err;
   }
   const test: any = testRes.rows[0];
+  const testDept = normalizeDepartment(test.department);
 
-  // 2. Fetch student
-  const studentRes = await client.execute({
-    sql: 'SELECT * FROM students WHERE id = ? LIMIT 1',
-    args: [studentId],
-  });
-  if (studentRes.rows.length === 0) {
-    const err: any = new Error('Student not found.');
-    err.status = 404;
+  // 3. Strict Academic Year, Department, Status & Window Guard
+  const eligibility = checkStudentEligibilityForTest(student, test, { enforceWindow: true });
+  if (!eligibility.eligible) {
+    const err: any = new Error(eligibility.reason || 'Access denied.');
+    err.status = eligibility.statusCode || 403;
     throw err;
   }
-  const student: any = studentRes.rows[0];
 
-  // 3. Strict Academic Year Isolation Guard
-  if (Number(student.year) !== Number(test.year)) {
+  // 4. Active attempt cross-test isolation: block switching to another test while an attempt is in progress
+  const otherActiveRes = await client.execute({
+    sql: `SELECT ta.id, ta.test_id, t.title as test_title
+          FROM test_attempts ta
+          LEFT JOIN tests t ON ta.test_id = t.id
+          WHERE ta.student_id = ? AND ta.test_id != ?
+            AND (ta.status = 'in_progress' OR ta.status = 'not_started')
+          LIMIT 1`,
+    args: [studentId, testId],
+  });
+  if (otherActiveRes.rows.length > 0) {
+    const other: any = otherActiveRes.rows[0];
     const err: any = new Error(
-      `Access Denied: This assessment is restricted to Year ${test.year} students. Your registered profile is Year ${student.year}.`
+      `You already have an active assessment attempt in progress (${other.test_title || other.test_id}). Complete or submit it before starting another test.`
     );
     err.status = 403;
     throw err;
   }
 
-  // 4. Check for existing attempt (excluding reset attempts)
+  // 5. Check for existing attempt (excluding reset attempts)
   const existingAttemptRes = await client.execute({
     sql: `SELECT * FROM test_attempts 
           WHERE test_id = ? AND student_id = ? AND status != 'reset'
@@ -4935,6 +6063,22 @@ export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: 
   if (existingAttemptRes.rows.length > 0) {
     const existingAttempt: any = existingAttemptRes.rows[0];
     const attemptId = String(existingAttempt.id);
+
+    if (existingAttempt.status === 'terminated') {
+      const err: any = new Error(existingAttempt.termination_reason || 'Assessment attempt has been terminated due to proctoring violations.');
+      err.status = 403;
+      err.terminated = true;
+      err.attempt = existingAttempt;
+      throw err;
+    }
+
+    if (existingAttempt.status === 'completed' || existingAttempt.status === 'submitted' || existingAttempt.status === 'auto_submitted') {
+      const err: any = new Error('You have already completed and submitted this assessment.');
+      err.status = 400;
+      err.alreadyCompleted = true;
+      err.attemptId = attemptId;
+      throw err;
+    }
 
     // Fetch frozen assigned questions in order
     const assignedQRes = await client.execute({
@@ -4989,31 +6133,22 @@ export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: 
         total_marks: Number(test.total_marks || 60),
         passing_marks: Number(test.passing_marks || 24),
         year: Number(test.year),
+        department: testDept,
+        department_label: formatDepartmentLabel(testDept),
         test_type: 'mcq',
       },
       questions: sanitizedQuestions,
     };
   }
 
-  // 5. New Attempt: Randomize and assign frozen question set
-  const poolRes = await client.execute({
-    sql: `SELECT id FROM questions 
-          WHERE (year = ? OR test_id = ?) 
-            AND question_type = 'mcq'
-            AND (is_archived = 0 OR is_archived IS NULL)
-            AND (is_active = 1 OR is_active IS NULL)`,
-    args: [Number(test.year), testId],
+  // 6. New Attempt: Resolve isolated MCQ pool for THIS test (never mix dedicated questions from other tests!)
+  const resolvedPool = await resolveTestQuestionPool(testId, {
+    year: test.year,
+    test_type: 'mcq',
+    question_bank: test.question_bank,
   });
 
-  let poolIds = Array.from(new Set(poolRes.rows.map((r: any) => String(r.id))));
-  if (poolIds.length === 0) {
-    // If no questions marked specifically as 'mcq', check all questions attached to test
-    const testSpecificRes = await client.execute({
-      sql: 'SELECT id FROM questions WHERE test_id = ? AND (is_archived = 0 OR is_archived IS NULL)',
-      args: [testId],
-    });
-    poolIds = Array.from(new Set(testSpecificRes.rows.map((r: any) => String(r.id))));
-  }
+  const poolIds = Array.from(new Set(resolvedPool.map((q) => String(q.id))));
 
   if (poolIds.length === 0) {
     const err: any = new Error(`No MCQ questions are currently available for Year ${test.year}.`);
@@ -5021,9 +6156,9 @@ export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: 
     throw err;
   }
 
-  // Shuffle question pool (Fisher-Yates)
+  // Shuffle question pool (Fisher-Yates with crypto.randomInt)
   for (let i = poolIds.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = crypto.randomInt(0, i + 1);
     [poolIds[i], poolIds[j]] = [poolIds[j], poolIds[i]];
   }
 
@@ -5106,6 +6241,8 @@ export async function startOrGetMcqAssessmentAttempt(testId: string, studentId: 
       total_marks: Number(test.total_marks || targetCount * 2),
       passing_marks: Number(test.passing_marks || Math.round(targetCount * 2 * 0.4)),
       year: Number(test.year),
+      department: testDept,
+      department_label: formatDepartmentLabel(testDept),
       test_type: 'mcq',
     },
     questions: sanitizedQuestions,
@@ -5116,20 +6253,63 @@ export async function saveStudentMcqAnswerInDb(
   attemptId: string,
   questionId: string,
   studentId: string,
-  selectedOption: string | null
+  selectedOption: string | null,
+  testId?: string
 ) {
   await initTursoDb();
   const client = getTursoClient();
 
   const attRes = await client.execute({
-    sql: 'SELECT * FROM test_attempts WHERE id = ? LIMIT 1',
+    sql: `SELECT ta.*, t.year as test_year, t.department as test_department,
+                 t.is_archived as test_is_archived, t.status as test_status,
+                 s.year as student_year, s.department as student_department
+          FROM test_attempts ta
+          LEFT JOIN tests t ON ta.test_id = t.id
+          LEFT JOIN students s ON ta.student_id = s.id
+          WHERE ta.id = ? LIMIT 1`,
     args: [attemptId],
   });
   if (attRes.rows.length === 0) throw new Error('Assessment attempt not found.');
   const attempt: any = attRes.rows[0];
 
   if (String(attempt.student_id) !== studentId) {
-    throw new Error('Unauthorized: Student ID does not match assessment attempt owner.');
+    const err: any = new Error('Unauthorized: Student ID does not match assessment attempt owner.');
+    err.status = 403;
+    throw err;
+  }
+
+  if (testId && String(attempt.test_id) !== String(testId)) {
+    const err: any = new Error('Unauthorized: Attempt does not belong to this assessment.');
+    err.status = 403;
+    throw err;
+  }
+
+  // Enforce student year + department eligibility from DB record
+  const elig = checkStudentEligibilityForTest(
+    { year: attempt.student_year, department: attempt.student_department },
+    {
+      year: attempt.test_year,
+      department: attempt.test_department,
+      is_archived: attempt.test_is_archived,
+      status: attempt.test_status,
+    },
+    { allowDraftOrArchived: true }
+  );
+  if (!elig.eligible) {
+    const err: any = new Error(elig.reason || 'Access denied for this department assessment.');
+    err.status = elig.statusCode || 403;
+    throw err;
+  }
+
+  // Verify question is frozen inside this attempt's attempt_questions
+  const aqCheck = await client.execute({
+    sql: 'SELECT id FROM attempt_questions WHERE attempt_id = ? AND question_id = ? LIMIT 1',
+    args: [attemptId, questionId],
+  });
+  if (aqCheck.rows.length === 0) {
+    const err: any = new Error('Question is not assigned to this assessment attempt.');
+    err.status = 403;
+    throw err;
   }
 
   const currentStatus = String(attempt.status || '').toLowerCase();
@@ -5139,7 +6319,7 @@ export async function saveStudentMcqAnswerInDb(
     err.terminated = true;
     throw err;
   }
-  if (currentStatus === 'completed' || currentStatus === 'submitted' || currentStatus === 'auto_submitted') {
+  if (currentStatus === 'completed' || currentStatus === 'submitted' || currentStatus === 'auto_submitted' || currentStatus === 'reset') {
     throw new Error('Assessment attempt has already concluded. No further answer submissions permitted.');
   }
 
@@ -5192,6 +6372,12 @@ export async function submitStudentMcqAssessmentInDb(
   if (attRes.rows.length === 0) throw new Error('Attempt not found for student.');
   const attempt: any = attRes.rows[0];
 
+  if (String(attempt.test_id) !== String(testId)) {
+    const err: any = new Error('Unauthorized: Attempt does not belong to this assessment.');
+    err.status = 403;
+    throw err;
+  }
+
   if (attempt.status === 'terminated') {
     const err: any = new Error(attempt.termination_reason || 'Assessment attempt has been terminated due to proctoring violations.');
     err.status = 403;
@@ -5199,12 +6385,26 @@ export async function submitStudentMcqAssessmentInDb(
     throw err;
   }
 
-  const testRes = await client.execute({
-    sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1',
-    args: [testId],
-  });
+  if (attempt.status === 'completed' || attempt.status === 'submitted' || attempt.status === 'auto_submitted') {
+    const err: any = new Error('This assessment attempt has already been submitted.');
+    err.status = 400;
+    throw err;
+  }
+
+  const [testRes, stuRes] = await Promise.all([
+    client.execute({ sql: 'SELECT * FROM tests WHERE id = ? LIMIT 1', args: [testId] }),
+    client.execute({ sql: 'SELECT id, year, department FROM students WHERE id = ? LIMIT 1', args: [studentId] }),
+  ]);
   if (testRes.rows.length === 0) throw new Error('Test not found.');
   const test: any = testRes.rows[0];
+  if (stuRes.rows.length > 0) {
+    const elig = checkStudentEligibilityForTest(stuRes.rows[0] as any, test, { allowDraftOrArchived: true });
+    if (!elig.eligible) {
+      const err: any = new Error(elig.reason || 'Access denied for this assessment.');
+      err.status = elig.statusCode || 403;
+      throw err;
+    }
+  }
 
   // Fetch assigned questions with authoritative correct_answer from database
   const qRes = await client.execute({
@@ -5432,10 +6632,14 @@ export async function getMcqAssessmentAnalyticsFromDb(testId: string) {
                  SUM(CASE WHEN ms.is_correct = 0 AND ms.selected_option IS NOT NULL THEN 1 ELSE 0 END) as incorrect_count
           FROM questions q
           LEFT JOIN mcq_submissions ms ON q.id = ms.question_id AND ms.test_id = ?
-          WHERE (q.test_id = ? OR q.id IN (SELECT question_id FROM attempt_questions WHERE attempt_id IN (SELECT id FROM test_attempts WHERE test_id = ?)))
+          WHERE (
+            q.test_id = ?
+            OR q.id IN (SELECT question_id FROM test_questions WHERE test_id = ?)
+            OR q.id IN (SELECT question_id FROM attempt_questions WHERE attempt_id IN (SELECT id FROM test_attempts WHERE test_id = ?))
+          )
           GROUP BY q.id
           ORDER BY q.created_at ASC`,
-    args: [testId, testId, testId],
+    args: [testId, testId, testId, testId],
   });
 
   const questionStats = qAccuracyRes.rows.map((row: any, idx: number) => {
@@ -5478,6 +6682,7 @@ export async function getMcqAssessmentAnalyticsFromDb(testId: string) {
       title: String(test.title),
       code: String(test.code || ''),
       year: Number(test.year),
+      department: normalizeDepartment(test.department || 'ALL'),
       total_marks: Number(test.total_marks),
       duration: Number(test.duration),
     },
@@ -5569,6 +6774,7 @@ export async function getMcqStudentResultDrilldownFromDb(testId: string, student
 export async function getAssessmentRankingsFromDb(params: {
   testId?: string;
   year?: number;
+  department?: string;
   search?: string;
   status?: string;
 }) {
@@ -5585,6 +6791,15 @@ export async function getAssessmentRankingsFromDb(params: {
   if (params.year && params.year > 0) {
     conditions.push('s.year = ?');
     args.push(Number(params.year));
+  }
+  if (params.department && params.department !== 'all' && params.department !== 'ALL') {
+    const normDept = normalizeDepartment(params.department);
+    if (normDept === 'AI&DS') {
+      conditions.push("UPPER(TRIM(s.department)) IN ('AI&DS', 'AIDS')");
+    } else {
+      conditions.push('UPPER(TRIM(s.department)) = ?');
+      args.push(normDept);
+    }
   }
   if (params.status && params.status !== 'all') {
     conditions.push('ta.status = ?');
@@ -5612,11 +6827,16 @@ export async function getAssessmentRankingsFromDb(params: {
            ta.tab_switches, ta.fullscreen_exits, ta.violation_count, ta.termination_reason, ta.terminated_at,
            s.full_name as student_name, s.register_number, s.department, s.year as student_year,
            t.title as test_title, t.total_marks as test_total_marks, t.test_type,
+           t.department as test_department, t.year as test_year,
            (SELECT COUNT(*) FROM attempt_questions aq WHERE aq.attempt_id = ta.id) as total_questions,
            (
              CASE 
                WHEN t.test_type = 'mcq' THEN (SELECT COUNT(*) FROM mcq_submissions ms WHERE ms.attempt_id = ta.id AND ms.selected_option IS NOT NULL AND ms.selected_option != '')
-               ELSE (SELECT COUNT(DISTINCT sub.question_id) FROM submissions sub WHERE (sub.attempt_id = ta.id OR sub.student_id = ta.student_id))
+               WHEN t.test_type = 'both' THEN (
+                 (SELECT COUNT(*) FROM mcq_submissions ms WHERE ms.attempt_id = ta.id AND ms.selected_option IS NOT NULL AND ms.selected_option != '') +
+                 (SELECT COUNT(DISTINCT sub.question_id) FROM submissions sub WHERE sub.attempt_id = ta.id)
+               )
+               ELSE (SELECT COUNT(DISTINCT sub.question_id) FROM submissions sub WHERE sub.attempt_id = ta.id)
              END
            ) as attempted_questions
     FROM test_attempts ta
@@ -5648,14 +6868,16 @@ export async function getAssessmentRankingsFromDb(params: {
       student_id: String(r.student_id),
       student_name: String(r.student_name || 'Candidate'),
       register_number: String(r.register_number),
-      department: String(r.department || 'CSE'),
+      department: normalizeDepartment(r.department || 'CSE'),
       year: Number(r.student_year || 2),
       test_id: String(r.test_id),
       test_title: String(r.test_title || 'Assessment'),
-      test_type: String(r.test_type || 'coding'),
-      score: Number(r.score || 0),
+      test_department: normalizeDepartment(r.test_department || 'ALL'),
+      test_year: Number(r.test_year || r.student_year || 2),
+      test_type: normalizeTestType(r.test_type || 'coding'),
+      score: roundScore(r.score || 0),
       max_score: Number(r.max_score || r.test_total_marks || 60),
-      percentage: Number(r.percentage || (r.max_score ? Math.round((Number(r.score || 0) / Number(r.max_score)) * 100) : 0)),
+      percentage: Number(r.percentage || (r.max_score ? Math.round((roundScore(r.score || 0) / Number(r.max_score)) * 100) : 0)),
       time_taken_seconds: timeTaken,
       time_taken_display: timeTakenDisplay,
       questions_attempted: `${attemptedQ} / ${totalQ}`,

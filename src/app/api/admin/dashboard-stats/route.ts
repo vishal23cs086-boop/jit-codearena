@@ -7,7 +7,11 @@ export const revalidate = 0;
 export async function GET(req: NextRequest) {
   try {
     const assessmentId = req.nextUrl.searchParams.get('assessmentId') || 'global';
-    const stats = await getDashboardStatsFromDb(assessmentId);
+    const department = req.nextUrl.searchParams.get('department') || undefined;
+    const yearStr = req.nextUrl.searchParams.get('year');
+    const year = yearStr && yearStr !== 'all' && !isNaN(Number(yearStr)) ? Number(yearStr) : undefined;
+
+    const stats = await getDashboardStatsFromDb(assessmentId, { department, year });
     return NextResponse.json({
       success: true,
       stats,

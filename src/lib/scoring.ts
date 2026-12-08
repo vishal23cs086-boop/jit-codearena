@@ -11,6 +11,7 @@ export interface ScoreCalculationParams {
   timeLimitMs: number;
   codeLength: number;
   code: string;
+  language?: string;
   attemptNumber: number; // 1, 2, 3...
   questionMaxMarks: number;
   config?: Partial<ScoringConfig>;
@@ -35,6 +36,34 @@ const DEFAULT_CONFIG: ScoringConfig = {
   attempts: 5,
 };
 
+function hasCodeComments(code: string, language?: string): boolean {
+  const lang = (language || 'python').trim().toLowerCase();
+  const hasBlockComment = code.includes('/*') && code.includes('*/');
+  const hasSlashComment = code.includes('//');
+  const hasHashComment = code.includes('#');
+
+  if (lang === 'python' || lang === 'pypy') {
+    return hasHashComment || code.includes('"""') || code.includes("'''");
+  }
+  if (lang === 'php') {
+    return hasSlashComment || hasBlockComment || hasHashComment;
+  }
+  if (lang === 'ruby' || lang === 'bash' || lang === 'r' || lang === 'perl') {
+    return hasHashComment;
+  }
+  if (lang === 'sql') {
+    return code.includes('--') || hasBlockComment;
+  }
+  if (
+    ['c', 'cpp', 'c++', 'csharp', 'c#', 'java', 'javascript', 'js', 'typescript', 'ts', 'go', 'golang', 'rust', 'kotlin', 'swift', 'scala', 'dart'].includes(
+      lang
+    )
+  ) {
+    return hasSlashComment || hasBlockComment;
+  }
+  return hasHashComment || hasSlashComment || hasBlockComment;
+}
+
 /**
  * Calculates official server-side marks for a coding problem submission
  */
@@ -50,6 +79,7 @@ export function calculateSubmissionScore(params: ScoreCalculationParams): ScoreR
     executionTimeMs,
     timeLimitMs,
     code,
+    language,
     attemptNumber,
     questionMaxMarks,
   } = params;
@@ -86,7 +116,7 @@ export function calculateSubmissionScore(params: ScoreCalculationParams): ScoreR
   // 3. Code Quality (Default 10%)
   // Evaluates comments presence, meaningful naming, no trivial loops, clean indentation
   let qualityFactor = 0.8; // Base clean code score
-  if (code.includes('#') || code.includes('"""')) qualityFactor += 0.1; // Documented code
+  if (hasCodeComments(code, language)) qualityFactor += 0.1; // Documented code
   if (code.length > 50 && code.length < 1500) qualityFactor += 0.1; // Optimal code size
   if (code.includes('eval(') || code.includes('exec(')) qualityFactor -= 0.5; // Penalize unsafe constructs
   qualityFactor = Math.min(1.0, Math.max(0.2, qualityFactor));

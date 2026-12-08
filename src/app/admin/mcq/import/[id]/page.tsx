@@ -26,6 +26,7 @@ import {
   CheckSquare,
 } from 'lucide-react';
 import { PdfImportRecord, PdfImportQuestion } from '@/types';
+import { TEST_DEPARTMENTS, formatDepartmentLabel } from '@/lib/utils';
 
 export default function McqImportReviewPage({
   params,
@@ -73,11 +74,14 @@ export default function McqImportReviewPage({
   const [showAssessmentModal, setShowAssessmentModal] = useState(false);
   const [assessmentTitle, setAssessmentTitle] = useState('');
   const [assessmentCode, setAssessmentCode] = useState('');
+  const [assessmentDepartment, setAssessmentDepartment] = useState<string>('ALL');
   const [assessmentDuration, setAssessmentDuration] = useState(60);
   const [assessmentQCount, setAssessmentQCount] = useState(30);
   const [assessmentMarksPerQ, setAssessmentMarksPerQ] = useState(2);
   const [assessmentPassingMarks, setAssessmentPassingMarks] = useState(24);
   const [assessmentStatus, setAssessmentStatus] = useState('published');
+  const [assessmentStartTime, setAssessmentStartTime] = useState('');
+  const [assessmentEndTime, setAssessmentEndTime] = useState('');
 
   useEffect(() => {
     loadImportDetails();
@@ -258,10 +262,14 @@ export default function McqImportReviewPage({
           title: assessmentTitle,
           code: assessmentCode,
           year: importRecord?.academic_year || 2,
+          department: assessmentDepartment,
+          question_bank: importRecord?.filename ? `pdf:${importRecord.filename}` : `import:${importId}`,
           duration_minutes: assessmentDuration,
           question_count: assessmentQCount,
           marks_per_question: assessmentMarksPerQ,
           passing_marks: assessmentPassingMarks,
+          start_time: assessmentStartTime || undefined,
+          end_time: assessmentEndTime || undefined,
           status: assessmentStatus,
         }),
       });
@@ -762,6 +770,56 @@ export default function McqImportReviewPage({
                     value={`Year ${importRecord?.academic_year || 2} (2026-2027)`}
                     disabled
                     className="w-full text-xs p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Department Assignment</label>
+                  <select
+                    value={assessmentDepartment}
+                    onChange={(e) => setAssessmentDepartment(e.target.value)}
+                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 font-semibold focus:outline-indigo-600 bg-white"
+                  >
+                    {TEST_DEPARTMENTS.map((dept) => (
+                      <option key={dept} value={dept}>
+                        {formatDepartmentLabel(dept)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Test Status</label>
+                  <select
+                    value={assessmentStatus}
+                    onChange={(e) => setAssessmentStatus(e.target.value)}
+                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 font-semibold focus:outline-indigo-600 bg-white"
+                  >
+                    <option value="published">Live / Published</option>
+                    <option value="scheduled">Scheduled</option>
+                    <option value="draft">Draft</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Start Date & Time (Optional)</label>
+                  <input
+                    type="datetime-local"
+                    value={assessmentStartTime}
+                    onChange={(e) => setAssessmentStartTime(e.target.value)}
+                    className="w-full text-xs p-2 rounded-xl border border-slate-300 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">End Date & Time (Optional)</label>
+                  <input
+                    type="datetime-local"
+                    value={assessmentEndTime}
+                    onChange={(e) => setAssessmentEndTime(e.target.value)}
+                    className="w-full text-xs p-2 rounded-xl border border-slate-300 font-mono"
                   />
                 </div>
               </div>

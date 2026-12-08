@@ -1,23 +1,47 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getQuestionsFromDb, createQuestionInDb, getQuestionPoolStats } from '@/lib/turso';
+import {
+  getQuestionsFromDb,
+  createQuestionInDb,
+  getQuestionPoolStats,
+  getQuestionBanksSummaryFromDb,
+} from '@/lib/turso';
 import { isAcademicYear } from '@/lib/utils';
 
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const statsOnly = searchParams.get('stats') === 'true';
+    const banksOnly = searchParams.get('banks') === 'true';
+
+    if (banksOnly) {
+      const banks = await getQuestionBanksSummaryFromDb();
+      return NextResponse.json({ success: true, banks });
+    }
 
     if (statsOnly) {
-      const stats = await getQuestionPoolStats();
-      return NextResponse.json({ success: true, stats });
+      const [stats, banks] = await Promise.all([
+        getQuestionPoolStats(),
+        getQuestionBanksSummaryFromDb(),
+      ]);
+      return NextResponse.json({ success: true, stats, banks });
     }
 
     const yearParam = searchParams.get('year');
-    const year = yearParam ? Number(yearParam) : undefined;
+    const year = yearParam && yearParam !== 'all' ? Number(yearParam) : undefined;
     const topic = searchParams.get('topic') || undefined;
     const difficulty = searchParams.get('difficulty') || undefined;
+    const question_type = searchParams.get('question_type') || undefined;
+    const source_pdf = searchParams.get('source_pdf') || undefined;
+    const bankOnly = searchParams.get('bankOnly') === 'true';
 
-    const questions = await getQuestionsFromDb({ year, topic, difficulty });
+    const questions = await getQuestionsFromDb({
+      year,
+      topic,
+      difficulty,
+      question_type,
+      source_pdf,
+      bankOnly,
+    });
     const stats = await getQuestionPoolStats();
 
     return NextResponse.json({

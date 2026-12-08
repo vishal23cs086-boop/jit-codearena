@@ -29,7 +29,21 @@ import {
   Info,
 } from 'lucide-react';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { ACADEMIC_YEARS, type AcademicYear, isAcademicYear, ordinalYear, yearBadgeClasses } from '@/lib/utils';
+import {
+  ACADEMIC_YEARS,
+  ASSESSMENT_TYPES,
+  type AcademicYear,
+  type AssessmentType,
+  TEST_DEPARTMENTS,
+  departmentBadgeClasses,
+  formatDepartmentLabel,
+  formatTestTypeLabel,
+  isAcademicYear,
+  normalizeDepartment,
+  normalizeTestType,
+  ordinalYear,
+  yearBadgeClasses,
+} from '@/lib/utils';
 
 interface QuestionDraft {
   id?: string;
@@ -57,15 +71,40 @@ interface AssessmentItem {
   passing_marks: number;
   start_time: string;
   end_time: string;
-  status: 'draft' | 'scheduled' | 'live' | 'completed' | 'closed' | 'archived';
-  test_type?: 'coding' | 'mcq' | string;
-  year: number; // 2 or 3
+  status: 'draft' | 'scheduled' | 'published' | 'live' | 'completed' | 'closed' | 'archived';
+  test_type?: 'coding' | 'mcq' | 'both' | string;
+  department?: string;
+  department_label?: string;
+  question_bank?: string;
+  year: number; // 1, 2, 3, or 4
   question_count: number;
+  question_ids?: string[];
   is_archived: boolean;
   created_at: string;
   updated_at: string;
   participant_count: number;
+  submission_count?: number;
+  average_score?: number;
+  top_score?: number;
   questions?: QuestionDraft[];
+}
+
+interface QuestionBanksSummary {
+  byYear: Record<number, { coding: number; mcq: number; both: number }>;
+  pdfSources: Array<{ key: string; label: string; source_pdf: string; year: number; count: number; question_type: 'mcq' }>;
+  pdfImports: Array<{ id: string; key: string; filename: string; year: number; count: number; status: string }>;
+}
+
+interface BankQuestionOption {
+  id: string;
+  title: string;
+  description: string;
+  question_type: 'coding' | 'mcq';
+  difficulty: string;
+  topic: string;
+  marks: number;
+  year: number;
+  source_pdf?: string;
 }
 
 export default function AssessmentManagementPage() {
@@ -73,20 +112,59 @@ export default function AssessmentManagementPage() {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [departmentFilter, setDepartmentFilter] = useState<string>('all');
+  const [yearFilter, setYearFilter] = useState<string>('all');
   const [poolStats, setPoolStats] = useState<{ year1Count: number; year2Count: number; year3Count: number; year4Count: number }>({
     year1Count: 0,
     year2Count: 0,
     year3Count: 0,
     year4Count: 0,
   });
-  const poolCountFor = (year: unknown) =>
-    Number(year) === 4
+  const [banksSummary, setBanksSummary] = useState<QuestionBanksSummary>({
+    byYear: {
+      1: { coding: 0, mcq: 0, both: 0 },
+      2: { coding: 0, mcq: 0, both: 0 },
+      3: { coding: 0, mcq: 0, both: 0 },
+      4: { coding: 0, mcq: 0, both: 0 },
+    },
+    pdfSources: [],
+    pdfImports: [],
+  });
+  const [bankQuestions, setBankQuestions] = useState<BankQuestionOption[]>([]);
+  const [loadingBankQuestions, setLoadingBankQuestions] = useState(false);
+
+  const poolCountFor = (year: unknown, testType: AssessmentType = 'coding', bankKey: string = 'default') => {
+    const yr = Number(year) || 2;
+    if (bankKey.startsWith('pdf:')) {
+      const pdfName = bankKey.slice('pdf:'.length);
+      const found = banksSummary.pdfSources.find((p) => p.source_pdf === pdfName && p.year === yr);
+      return found ? found.count : 0;
+    }
+    if (bankKey.startsWith('import:')) {
+      const impId = bankKey.slice('import:'.length);
+      const found = banksSummary.pdfImports.find((p) => p.id === impId);
+      return found ? found.count : 0;
+    }
+    const yrStats = banksSummary.byYear[yr];
+    if (yrStats) {
+      const effectiveType =
+        bankKey === 'coding_bank'
+          ? 'coding'
+          : bankKey === 'mcq_bank'
+          ? 'mcq'
+          : bankKey === 'both_bank'
+          ? 'both'
+          : testType;
+      return yrStats[effectiveType] ?? 0;
+    }
+    return yr === 4
       ? poolStats.year4Count
-      : Number(year) === 3
+      : yr === 3
         ? poolStats.year3Count
-        : Number(year) === 1
+        : yr === 1
           ? poolStats.year1Count
           : poolStats.year2Count;
+  };
 
   // Modals state
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -108,7 +186,13 @@ export default function AssessmentManagementPage() {
   const [formStartTime, setFormStartTime] = useState('');
   const [formEndTime, setFormEndTime] = useState('');
   const [formYear, setFormYear] = useState<AcademicYear>(2);
+  const [formDepartment, setFormDepartment] = useState<string>('ALL');
+  const [formTestType, setFormTestType] = useState<AssessmentType>('coding');
+  const [formQuestionBank, setFormQuestionBank] = useState<string>('default');
+  const [formStatus, setFormStatus] = useState<'draft' | 'scheduled' | 'live' | 'closed'>('live');
   const [formQuestionCount, setFormQuestionCount] = useState<number>(0);
+  const [formSelectedQuestionIds, setFormSelectedQuestionIds] = useState<string[]>([]);
+  const [showQuestionPicker, setShowQuestionPicker] = useState(false);
   const [formQuestions, setFormQuestions] = useState<QuestionDraft[]>([]);
 
   // New question mini-form state
@@ -141,6 +225,9 @@ export default function AssessmentManagementPage() {
           year1Count: dataStats.stats.year1Count || 0,
         });
       }
+      if (dataStats.success && dataStats.banks) {
+        setBanksSummary(dataStats.banks);
+      }
     } catch (err) {
       console.error('Failed to load assessments:', err);
     } finally {
@@ -152,17 +239,64 @@ export default function AssessmentManagementPage() {
     fetchAssessments();
   }, []);
 
+  const loadBankQuestions = async (year: number, testType: AssessmentType, bankKey: string) => {
+    try {
+      setLoadingBankQuestions(true);
+      const params = new URLSearchParams({
+        year: String(year),
+        bankOnly: 'true',
+      });
+      const effectiveType =
+        bankKey === 'coding_bank'
+          ? 'coding'
+          : bankKey === 'mcq_bank'
+          ? 'mcq'
+          : bankKey === 'both_bank'
+          ? 'both'
+          : testType;
+      if (effectiveType !== 'both') {
+        params.set('question_type', effectiveType);
+      }
+      if (bankKey.startsWith('pdf:')) {
+        params.set('source_pdf', bankKey.slice('pdf:'.length));
+      }
+      const res = await fetch(`/api/admin/questions?${params.toString()}`);
+      const data = await res.json();
+      if (data.success && Array.isArray(data.questions)) {
+        setBankQuestions(data.questions);
+      } else {
+        setBankQuestions([]);
+      }
+    } catch {
+      setBankQuestions([]);
+    } finally {
+      setLoadingBankQuestions(false);
+    }
+  };
+
+  useEffect(() => {
+    if (showCreateModal) {
+      loadBankQuestions(formYear, formTestType, formQuestionBank);
+    }
+  }, [showCreateModal, formYear, formTestType, formQuestionBank]);
+
   const openCreateModal = () => {
     setEditingAssessment(null);
     setFormTitle('');
-    setFormCode(`JIT-Y2-PY-${Math.floor(1000 + Math.random() * 9000)}`);
+    setFormDepartment('ALL');
+    setFormTestType('coding');
+    setFormQuestionBank('default');
+    setFormStatus('live');
+    setFormYear(2);
+    setFormCode(`JIT-Y2-ALL-PY-${Math.floor(1000 + Math.random() * 9000)}`);
     setFormDescription('');
     setFormInstructions('Ensure full screen is maintained. Avoid switching tabs or accessing unauthorized windows.');
     setFormDuration(60);
     setFormTotalMarks(100);
     setFormPassingMarks(40);
-    setFormYear(2);
-    setFormQuestionCount(poolStats.year2Count || 4);
+    setFormQuestionCount(banksSummary.byYear[2]?.coding || poolStats.year2Count || 2);
+    setFormSelectedQuestionIds([]);
+    setShowQuestionPicker(false);
     const now = new Date();
     setFormStartTime(now.toISOString().slice(0, 16));
     const nextWeek = new Date(Date.now() + 7 * 86400000);
@@ -183,14 +317,27 @@ export default function AssessmentManagementPage() {
     setFormStartTime(test.start_time ? test.start_time.slice(0, 16) : '');
     setFormEndTime(test.end_time ? test.end_time.slice(0, 16) : '');
     setFormYear(isAcademicYear(test.year) ? test.year : 2);
+    setFormDepartment(normalizeDepartment(test.department || 'ALL'));
+    setFormTestType(normalizeTestType(test.test_type));
+    setFormQuestionBank(test.question_bank || 'default');
+    setFormStatus(
+      test.status === 'scheduled' || test.status === 'closed' || test.status === 'draft'
+        ? test.status
+        : 'live'
+    );
     setFormQuestionCount(Number(test.question_count || 0));
+    setFormSelectedQuestionIds(Array.isArray(test.question_ids) ? test.question_ids : []);
+    setShowQuestionPicker(false);
 
     // Fetch full question list for this test
     try {
       const res = await fetch(`/api/admin/assessments/${test.id}`);
       const data = await res.json();
-      if (data.success && data.assessment?.questions) {
-        setFormQuestions(data.assessment.questions);
+      if (data.success && data.assessment) {
+        setFormQuestions(data.assessment.questions || []);
+        if (Array.isArray(data.assessment.question_ids)) {
+          setFormSelectedQuestionIds(data.assessment.question_ids);
+        }
       } else {
         setFormQuestions([]);
       }
@@ -224,7 +371,8 @@ export default function AssessmentManagementPage() {
     setShowAddQuestion(false);
   };
 
-  const handleSaveAssessment = async (targetStatus: 'draft' | 'live' | 'scheduled') => {
+  const handleSaveAssessment = async (overrideStatus?: 'draft' | 'live' | 'scheduled' | 'closed') => {
+    const targetStatus = overrideStatus || formStatus;
     const trimmedTitle = formTitle.trim();
     if (!trimmedTitle) {
       alert('Assessment title is required.');
@@ -256,9 +404,18 @@ export default function AssessmentManagementPage() {
       return;
     }
 
-    const currentPool = poolCountFor(formYear);
-    if (formQuestions.length === 0 && Number(formQuestionCount) > currentPool) {
-      alert(`Only ${currentPool} questions are available in the Year ${formYear} question bank.`);
+    const currentPool = poolCountFor(formYear, formTestType, formQuestionBank);
+    const effectiveQuestionCount =
+      formSelectedQuestionIds.length > 0
+        ? formSelectedQuestionIds.length
+        : formQuestions.length > 0
+        ? formQuestions.length
+        : Number(formQuestionCount);
+
+    if (formSelectedQuestionIds.length === 0 && formQuestions.length === 0 && Number(formQuestionCount) > currentPool) {
+      alert(
+        `Only ${currentPool} questions are available in the selected Year ${formYear} ${formatTestTypeLabel(formTestType)} question bank.`
+      );
       return;
     }
 
@@ -277,7 +434,11 @@ export default function AssessmentManagementPage() {
         end_time: formEndTime || new Date(Date.now() + 86400000 * 7).toISOString(),
         status: targetStatus,
         year: Number(formYear),
-        question_count: Number(formQuestionCount),
+        department: normalizeDepartment(formDepartment),
+        test_type: formTestType,
+        question_bank: formQuestionBank,
+        question_count: effectiveQuestionCount,
+        question_ids: formSelectedQuestionIds,
         questions: formQuestions,
       };
 
@@ -305,7 +466,10 @@ export default function AssessmentManagementPage() {
         if (data.success) {
           setActionMessage({
             type: 'success',
-            text: targetStatus === 'live' ? 'Assessment created & published LIVE!' : 'Assessment saved as Draft!',
+            text:
+              targetStatus === 'live'
+                ? 'Assessment created & published LIVE!'
+                : `Assessment saved (${targetStatus.toUpperCase()})!`,
           });
           setShowCreateModal(false);
           fetchAssessments();
@@ -421,13 +585,21 @@ export default function AssessmentManagementPage() {
         t.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
         (t.code && t.code.toLowerCase().includes(searchQuery.toLowerCase()));
 
+      const matchesDepartment =
+        departmentFilter === 'all' || normalizeDepartment(t.department) === departmentFilter;
+
+      const matchesYear =
+        yearFilter === 'all' || Number(t.year) === Number(yearFilter);
+
+      if (!matchesSearch || !matchesDepartment || !matchesYear) return false;
+
       const isArchived = Boolean(t.is_archived || t.status === 'archived');
-      if (statusFilter === 'all') return matchesSearch;
-      if (statusFilter === 'archived') return matchesSearch && isArchived;
+      if (statusFilter === 'all') return true;
+      if (statusFilter === 'archived') return isArchived;
       if (isArchived && statusFilter !== 'archived') return false;
-      return matchesSearch && t.status.toLowerCase() === statusFilter.toLowerCase();
+      return t.status.toLowerCase() === statusFilter.toLowerCase();
     });
-  }, [assessments, searchQuery, statusFilter]);
+  }, [assessments, searchQuery, statusFilter, departmentFilter, yearFilter]);
 
   const liveCalculatedMarks = formQuestions.reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
 
@@ -490,19 +662,49 @@ export default function AssessmentManagementPage() {
       </div>
 
       {/* FILTER CONTROLS */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-3 rounded-2xl border border-slate-200 shadow-xs">
-        <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Search by title or code..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
-          />
+      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-white p-3 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-64">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Search by title or code..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+
+          <select
+            value={departmentFilter}
+            onChange={(e) => setDepartmentFilter(e.target.value)}
+            aria-label="Filter by Department"
+            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">All Dept Filters</option>
+            {TEST_DEPARTMENTS.map((d) => (
+              <option key={d} value={d}>
+                {formatDepartmentLabel(d)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={yearFilter}
+            onChange={(e) => setYearFilter(e.target.value)}
+            aria-label="Filter by Academic Year"
+            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">All Academic Years</option>
+            {ACADEMIC_YEARS.map((y) => (
+              <option key={y} value={String(y)}>
+                {ordinalYear(y)} Year
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0 text-xs">
+        <div className="flex items-center gap-1.5 w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0 text-xs">
           {[
             { id: 'all', label: 'All' },
             { id: 'live', label: 'Live' },
@@ -571,7 +773,7 @@ export default function AssessmentManagementPage() {
                   <th className="py-3 px-4">Assessment</th>
                   <th className="py-3 px-3 text-center">Questions</th>
                   <th className="py-3 px-3 text-center">Duration</th>
-                  <th className="py-3 px-3 text-center">Participants</th>
+                  <th className="py-3 px-3 text-center">Participants / Avg</th>
                   <th className="py-3 px-3">Start Window</th>
                   <th className="py-3 px-3">End Window</th>
                   <th className="py-3 px-3 text-center">Status</th>
@@ -586,13 +788,14 @@ export default function AssessmentManagementPage() {
                   const isDraft = test.status === 'draft';
                   const isClosed = test.status === 'closed';
                   const isArchived = test.is_archived || test.status === 'archived';
+                  const deptBadge = departmentBadgeClasses(test.department);
 
                   return (
                     <tr key={test.id} className="hover:bg-slate-50/70 transition">
                       {/* Title & Code */}
                       <td className="py-3.5 px-4">
                         <div className="space-y-1">
-                          <div className="flex items-center gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-bold text-slate-900 hover:text-indigo-600 cursor-pointer text-sm" onClick={() => openEditModal(test)}>
                               {test.title}
                             </span>
@@ -601,19 +804,33 @@ export default function AssessmentManagementPage() {
                                 yearBadgeClasses(test.year).badge
                               }`}
                             >
-                              {ordinalYear(test.year)} Year Assessment
+                              {ordinalYear(test.year)} Year
                             </span>
-                            {test.test_type === 'mcq' && (
-                              <span className="px-2 py-0.5 rounded-full font-bold text-[10px] bg-purple-50 text-purple-700 border border-purple-200">
-                                MCQ
-                              </span>
-                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-bold text-[10px] border ${deptBadge}`}
+                            >
+                              {formatDepartmentLabel(test.department)}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] border ${
+                              test.test_type === 'mcq'
+                                ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                : test.test_type === 'both'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-sky-50 text-sky-700 border-sky-200'
+                            }`}>
+                              {formatTestTypeLabel(test.test_type)}
+                            </span>
                           </div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="px-1.5 py-0.5 bg-slate-100 text-slate-600 font-mono text-[10px] rounded border border-slate-200">
                               {test.code || test.id.slice(0, 8)}
                             </span>
                             <span className="text-[11px] text-slate-400">• {test.total_marks || 100} Marks</span>
+                            {test.question_bank && test.question_bank !== 'default' && (
+                              <span className="text-[10px] text-slate-500 font-mono bg-slate-50 px-1.5 py-0.5 rounded border border-slate-200">
+                                Bank: {test.question_bank.replace(/^pdf:/, 'PDF: ')}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -631,10 +848,20 @@ export default function AssessmentManagementPage() {
 
                       {/* Participants */}
                       <td className="py-3.5 px-3 text-center font-medium text-slate-700">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px]">
-                          <Users className="w-3 h-3 text-slate-500" />
-                          <span>{test.participant_count}</span>
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px]">
+                            <Users className="w-3 h-3 text-slate-500" />
+                            <span>{test.participant_count}</span>
+                            {typeof test.submission_count === 'number' && (
+                              <span className="text-slate-400">/ {test.submission_count} sub</span>
+                            )}
+                          </span>
+                          {typeof test.average_score === 'number' && test.participant_count > 0 && (
+                            <span className="text-[10px] text-slate-500 font-mono">
+                              Avg {test.average_score}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Start Date */}
@@ -694,14 +921,23 @@ export default function AssessmentManagementPage() {
                             <Eye className="w-3.5 h-3.5" />
                           </button>
 
-                          {/* MCQ Analytics (if MCQ test) */}
-                          {test.test_type === 'mcq' && (
+                          {/* Independent Test Rankings */}
+                          <Link
+                            href={`/admin/rankings?testId=${test.id}`}
+                            className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-slate-100 rounded-lg transition"
+                            title="View Independent Test Rankings"
+                          >
+                            <Award className="w-3.5 h-3.5 text-amber-600" />
+                          </Link>
+
+                          {/* MCQ Analytics (if MCQ or Both test) */}
+                          {(test.test_type === 'mcq' || test.test_type === 'both') && (
                             <Link
                               href={`/admin/mcq/analytics/${test.id}`}
                               className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-slate-100 rounded-lg transition"
                               title="View MCQ Performance & Leaderboard"
                             >
-                              <Award className="w-3.5 h-3.5 text-indigo-600" />
+                              <FileCode className="w-3.5 h-3.5 text-purple-600" />
                             </Link>
                           )}
 
@@ -832,13 +1068,32 @@ export default function AssessmentManagementPage() {
                 <span className="font-bold text-indigo-700">{ordinalYear(viewingAssessment.year)} Year Assessment</span>
               </div>
               <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
+                <span className="text-slate-400 text-[10px] uppercase font-bold block mb-1">Department Assignment</span>
+                <span className="font-bold text-slate-900">{formatDepartmentLabel(viewingAssessment.department)}</span>
+              </div>
+              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
+                <span className="text-slate-400 text-[10px] uppercase font-bold block mb-1">Assessment Type</span>
+                <span className="font-bold text-purple-700">{formatTestTypeLabel(viewingAssessment.test_type)}</span>
+              </div>
+              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
+                <span className="text-slate-400 text-[10px] uppercase font-bold block mb-1">Question Bank</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {(viewingAssessment.question_bank || 'default').replace(/^pdf:/, 'PDF: ')}
+                </span>
+              </div>
+              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
                 <span className="text-slate-400 text-[10px] uppercase font-bold block mb-1">Status</span>
                 <span className="font-bold uppercase text-emerald-700">{viewingAssessment.status}</span>
               </div>
               <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
                 <span className="text-slate-400 text-[10px] uppercase font-bold block mb-1">Available in Question Bank</span>
                 <span className="font-bold text-indigo-600">
-                  {poolCountFor(viewingAssessment.year)} questions
+                  {poolCountFor(
+                    viewingAssessment.year,
+                    normalizeTestType(viewingAssessment.test_type),
+                    viewingAssessment.question_bank || 'default'
+                  )}{' '}
+                  questions
                 </span>
               </div>
               <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
@@ -1006,53 +1261,234 @@ export default function AssessmentManagementPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-2xl">
-                <div>
-                  <label className="block text-slate-800 font-bold mb-1">
-                    Academic Year Restriction <span className="text-rose-500">*</span>
-                  </label>
-                  <select
-                    value={formYear}
-                    onChange={(e) => setFormYear(Number(e.target.value) as AcademicYear)}
-                    className="w-full bg-white border border-indigo-200 rounded-xl p-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
-                  >
-                    {ACADEMIC_YEARS.map((y) => (
-                      <option key={y} value={y}>{ordinalYear(y)} Year Assessment (Strict Year {y} Pool)</option>
-                    ))}
-                  </select>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Available in {ordinalYear(formYear)} Year Question Bank:{' '}
-                    <strong className="text-indigo-600 font-bold">
-                      {poolCountFor(formYear)} questions
-                    </strong>
-                  </p>
+              <div className="space-y-4 p-4 bg-slate-50 border border-slate-200 rounded-2xl">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Academic Year <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={formYear}
+                      onChange={(e) => {
+                        const nextYear = Number(e.target.value) as AcademicYear;
+                        setFormYear(nextYear);
+                        setFormSelectedQuestionIds([]);
+                      }}
+                      className="w-full bg-white border border-indigo-200 rounded-xl p-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
+                    >
+                      {ACADEMIC_YEARS.map((y) => (
+                        <option key={y} value={y}>
+                          {ordinalYear(y)} Year (Year {y})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Department <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={formDepartment}
+                      onChange={(e) => setFormDepartment(normalizeDepartment(e.target.value))}
+                      className="w-full bg-white border border-indigo-200 rounded-xl p-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
+                    >
+                      {TEST_DEPARTMENTS.map((dept) => (
+                        <option key={dept} value={dept}>
+                          {formatDepartmentLabel(dept)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Assessment Type <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={formTestType}
+                      onChange={(e) => {
+                        const nextType = normalizeTestType(e.target.value);
+                        setFormTestType(nextType);
+                        setFormSelectedQuestionIds([]);
+                        if (nextType === 'coding' && formQuestionBank === 'mcq_bank') setFormQuestionBank('coding_bank');
+                        if (nextType === 'mcq' && formQuestionBank === 'coding_bank') setFormQuestionBank('mcq_bank');
+                      }}
+                      className="w-full bg-white border border-indigo-200 rounded-xl p-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
+                    >
+                      {ASSESSMENT_TYPES.map((t) => (
+                        <option key={t.value} value={t.value}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Test Status <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={formStatus}
+                      onChange={(e) =>
+                        setFormStatus(e.target.value as 'draft' | 'scheduled' | 'live' | 'closed')
+                      }
+                      className="w-full bg-white border border-slate-200 rounded-xl p-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="live">Live (Active)</option>
+                      <option value="scheduled">Scheduled (Upcoming)</option>
+                      <option value="draft">Draft (Hidden)</option>
+                      <option value="closed">Closed</option>
+                    </select>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-slate-800 font-bold mb-1">
-                    Number of Questions to Assign (Server-side Randomized)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={poolCountFor(formYear)}
-                    placeholder="Enter question count"
-                    value={formQuestionCount}
-                    onChange={(e) => setFormQuestionCount(Number(e.target.value))}
-                    className={`w-full bg-white border rounded-xl p-2.5 font-mono text-slate-900 focus:outline-none ${
-                      formQuestionCount > poolCountFor(formYear)
-                        ? 'border-rose-400 bg-rose-50/40 text-rose-900'
-                        : 'border-slate-200 focus:border-indigo-500'
-                    }`}
-                  />
-                  {formQuestionCount > poolCountFor(formYear) ? (
-                    <p className="text-[11px] text-rose-600 font-semibold mt-1">
-                      Only {poolCountFor(formYear)} questions are available in the Year {formYear} question bank.
-                    </p>
-                  ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Question Bank <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={formQuestionBank}
+                      onChange={(e) => {
+                        setFormQuestionBank(e.target.value);
+                        setFormSelectedQuestionIds([]);
+                      }}
+                      className="w-full bg-white border border-slate-200 rounded-xl p-2.5 font-semibold text-slate-900 focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="default">
+                        Default {formatTestTypeLabel(formTestType)} Bank ({poolCountFor(formYear, formTestType, 'default')} available)
+                      </option>
+                      <option value="coding_bank">
+                        Python Coding Bank ({banksSummary?.byYear[formYear]?.coding ?? poolCountFor(formYear, 'coding', 'default')} available)
+                      </option>
+                      <option value="mcq_bank">
+                        MCQ Question Bank ({banksSummary?.byYear[formYear]?.mcq ?? 0} available)
+                      </option>
+                      <option value="both_bank">
+                        Combined Python + MCQ Bank ({banksSummary?.byYear[formYear]?.both ?? poolCountFor(formYear, 'both', 'default')} available)
+                      </option>
+                      {(banksSummary?.pdfSources || [])
+                        .filter((p) => p.year === formYear)
+                        .map((p) => (
+                          <option key={p.source_pdf} value={p.key || `pdf:${p.source_pdf}`}>
+                            Imported PDF: {p.source_pdf} ({p.count} Qs)
+                          </option>
+                        ))}
+                      <option value="custom">Custom / Manual Questions Only</option>
+                    </select>
                     <p className="text-[11px] text-slate-500 mt-1">
-                      Each candidate receives {formQuestionCount} randomly selected questions from the Year {formYear} pool.
+                      Available in selected Year {formYear} pool:{' '}
+                      <strong className="text-indigo-600 font-bold">
+                        {poolCountFor(formYear, formTestType, formQuestionBank)} questions
+                      </strong>
+                      . Question banks are isolated per test and never overwritten.
                     </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-slate-800 font-bold mb-1">
+                      Questions to Assign {formSelectedQuestionIds.length > 0 ? '(Manual Selection Active)' : '(Server-side Isolated Selection)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, poolCountFor(formYear, formTestType, formQuestionBank))}
+                      placeholder="Enter question count"
+                      disabled={formSelectedQuestionIds.length > 0}
+                      value={formSelectedQuestionIds.length > 0 ? formSelectedQuestionIds.length : formQuestionCount}
+                      onChange={(e) => setFormQuestionCount(Number(e.target.value))}
+                      className={`w-full bg-white border rounded-xl p-2.5 font-mono text-slate-900 focus:outline-none ${
+                        formSelectedQuestionIds.length === 0 &&
+                        formQuestions.length === 0 &&
+                        formQuestionCount > poolCountFor(formYear, formTestType, formQuestionBank)
+                          ? 'border-rose-400 bg-rose-50/40 text-rose-900'
+                          : 'border-slate-200 focus:border-indigo-500'
+                      }`}
+                    />
+                    {formSelectedQuestionIds.length > 0 ? (
+                      <p className="text-[11px] text-indigo-700 font-semibold mt-1">
+                        {formSelectedQuestionIds.length} specific question(s) selected below for this test.
+                      </p>
+                    ) : formQuestions.length === 0 && formQuestionCount > poolCountFor(formYear, formTestType, formQuestionBank) ? (
+                      <p className="text-[11px] text-rose-600 font-semibold mt-1">
+                        Only {poolCountFor(formYear, formTestType, formQuestionBank)} questions are available in the selected pool.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Assigns {formQuestionCount} isolated question(s) for {formatDepartmentLabel(formDepartment)} (frozen when student starts).
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Optional Manual Question Bank Picker */}
+                <div className="pt-1">
+                  <div className="flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setShowQuestionPicker((v) => !v)}
+                      className="text-xs font-bold text-indigo-700 hover:text-indigo-900 underline underline-offset-2"
+                    >
+                      {showQuestionPicker
+                        ? 'Hide Specific Question Bank Picker'
+                        : `Select Specific Questions from Bank (${bankQuestions.length} loaded, ${formSelectedQuestionIds.length} selected)`}
+                    </button>
+                    {formSelectedQuestionIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFormSelectedQuestionIds([])}
+                        className="text-[11px] font-semibold text-rose-600 hover:underline"
+                      >
+                        Clear Selection ({formSelectedQuestionIds.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {showQuestionPicker && (
+                    <div className="mt-2 max-h-48 overflow-y-auto bg-white border border-slate-200 rounded-xl p-2 space-y-1">
+                      {loadingBankQuestions ? (
+                        <p className="text-[11px] text-slate-500 p-2">Loading bank questions...</p>
+                      ) : bankQuestions.length === 0 ? (
+                        <p className="text-[11px] text-slate-500 p-2">No bank questions match Year {formYear} and selected pool.</p>
+                      ) : (
+                        bankQuestions.map((bq) => {
+                          const checked = formSelectedQuestionIds.includes(bq.id);
+                          return (
+                            <label
+                              key={bq.id}
+                              className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-xs cursor-pointer transition ${
+                                checked ? 'bg-indigo-50 border-indigo-300' : 'border-transparent hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setFormSelectedQuestionIds((prev) =>
+                                      prev.includes(bq.id)
+                                        ? prev.filter((id) => id !== bq.id)
+                                        : [...prev, bq.id]
+                                    )
+                                  }
+                                  className="rounded border-slate-300 text-indigo-600"
+                                />
+                                <span className="truncate font-medium text-slate-800">{bq.title}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] uppercase font-mono">
+                                  {bq.question_type || 'coding'}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono">
+                                  {bq.marks}m
+                                </span>
+                              </div>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -1257,6 +1693,17 @@ export default function AssessmentManagementPage() {
               >
                 {actionLoading ? 'Saving...' : 'Save as Draft'}
               </button>
+
+              {formStatus !== 'live' && formStatus !== 'draft' && (
+                <button
+                  type="button"
+                  disabled={actionLoading}
+                  onClick={() => handleSaveAssessment(formStatus)}
+                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition"
+                >
+                  {actionLoading ? 'Saving...' : `Save as ${formStatus.toUpperCase()}`}
+                </button>
+              )}
 
               <button
                 type="button"

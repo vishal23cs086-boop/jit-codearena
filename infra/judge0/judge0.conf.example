@@ -1,0 +1,75 @@
+# ==============================================================================
+# Code Arena - Judge0 CE / Extra CE Configuration Template
+# ==============================================================================
+# Copy to infra/judge0/judge0.conf before starting Docker Compose.
+# Keep secrets (AUTHN_TOKEN, POSTGRES_PASSWORD, REDIS_PASSWORD) in .env rather
+# than committing them here. See official docs: https://ce.judge0.com/docs
+
+# ------------------------------------------------------------------------------
+# Authentication (leave AUTHN_TOKEN set in .env; Judge0 reads env overrides)
+# ------------------------------------------------------------------------------
+AUTHN_HEADER=X-Auth-Token
+
+# ------------------------------------------------------------------------------
+# Worker & Queue Settings
+# ------------------------------------------------------------------------------
+# Set COUNT only after inspecting actual Dell Blade Server CPU/RAM and running
+# progressive load tests (10, 25, 50, 100). Start conservatively (e.g. 2-4).
+# Judge0 also reads COUNT from .env if omitted here.
+INTERVAL=0.1
+
+# Wait for synchronous wait=true calls if ever used (Code Arena uses async batch)
+ENABLE_WAIT_RESULT=true
+
+# Keep stdout and stderr separate for Code Arena console rendering
+REDIRECT_STDERR_TO_STDOUT=false
+
+# ------------------------------------------------------------------------------
+# Sandbox Security & Isolation (Mandatory for Examination Platform)
+# ------------------------------------------------------------------------------
+# Disable network access inside student code sandboxes
+ENABLE_NETWORK=false
+
+# Disable arbitrary compiler flags from client requests
+ENABLE_COMPILER_OPTIONS=false
+ENABLE_COMMAND_LINE_ARGUMENTS=false
+ENABLE_ADDITIONAL_FILES=false
+
+# Keep per-request overrides disabled or tightly bounded below
+ALLOW_ENABLE_NETWORK=false
+
+# ------------------------------------------------------------------------------
+# Default & Maximum Resource Ceilings (Isolate)
+# ------------------------------------------------------------------------------
+# CPU & Wall time in seconds
+CPU_TIME_LIMIT=2
+MAX_CPU_TIME_LIMIT=15
+CPU_EXTRA_TIME=0.5
+MAX_CPU_EXTRA_TIME=2
+WALL_TIME_LIMIT=5
+MAX_WALL_TIME_LIMIT=20
+
+# Memory limit in KB (131072 KB = 128 MB, 524288 KB = 512 MB)
+MEMORY_LIMIT=131072
+MAX_MEMORY_LIMIT=524288
+
+# Stack limit in KB (65536 KB = 64 MB)
+STACK_LIMIT=65536
+MAX_STACK_LIMIT=131072
+
+# Process/thread count limits (allows JVM/Go/Node runtime threads while blocking fork bombs)
+MAX_PROCESSES_AND_OR_THREADS=60
+MAX_MAX_PROCESSES_AND_OR_THREADS=120
+ENABLE_PER_PROCESS_AND_THREAD_TIME_LIMIT=false
+ENABLE_PER_PROCESS_AND_THREAD_MEMORY_LIMIT=true
+
+# Output / file size limits in KB (1024 KB = 1 MB)
+MAX_FILE_SIZE=1024
+MAX_MAX_FILE_SIZE=4096
+
+# Runs per submission
+NUMBER_OF_RUNS=1
+MAX_NUMBER_OF_RUNS=1
+
+# Cache submission results briefly (seconds)
+SUBMISSION_CACHE_DURATION=60

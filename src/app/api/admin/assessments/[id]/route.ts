@@ -65,7 +65,11 @@ export async function PUT(
       status: body.status,
       is_archived: body.is_archived,
       year: body.year !== undefined ? Number(body.year) : undefined,
+      department: body.department,
+      question_bank: body.question_bank ?? body.questionBank,
+      test_type: body.test_type ?? body.testType ?? body.assessment_type ?? body.assessmentType,
       question_count: normalizedQuestionCount,
+      question_ids: Array.isArray(body.question_ids) ? body.question_ids : Array.isArray(body.questionIds) ? body.questionIds : undefined,
       questions: body.questions,
     });
 

@@ -36,6 +36,8 @@ export async function POST(
       description: body.description,
       instructions: body.instructions,
       year: Number(body.year || 2),
+      department: body.department || 'ALL',
+      question_bank: body.question_bank || `import:${id}`,
       duration_minutes: body.duration_minutes ? Number(body.duration_minutes) : 60,
       question_count: body.question_count ? Number(body.question_count) : 30,
       marks_per_question: body.marks_per_question ? Number(body.marks_per_question) : 2,

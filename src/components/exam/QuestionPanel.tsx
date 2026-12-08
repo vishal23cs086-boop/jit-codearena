@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import { Question } from '@/types';
-import { BookOpen, History, Award, Clock, Cpu, CheckCircle2, XCircle } from 'lucide-react';
+import { normalizeMemoryLimitKb } from '@/lib/execution/languages';
+import { BookOpen, History, Award, Clock, Cpu, CheckCircle2 } from 'lucide-react';
 
 interface QuestionPanelProps {
   question: Question;
@@ -98,7 +99,7 @@ export const QuestionPanel: React.FC<QuestionPanelProps> = ({
                   <Clock className="w-3 h-3" /> {question.time_limit_ms / 1000}s limit
                 </span>
                 <span className="flex items-center gap-1 text-slate-500 px-2 py-0.5 font-mono">
-                  <Cpu className="w-3 h-3" /> {Math.round(question.memory_limit_kb / 1024)}MB
+                  <Cpu className="w-3 h-3" /> {Math.round(normalizeMemoryLimitKb(question.memory_limit_kb, 131072) / 1024)}MB
                 </span>
               </div>
             </div>

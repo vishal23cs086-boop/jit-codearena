@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { exportToCsv, exportSectionsToCsv, exportSectionsToExcel } from '@/lib/utils';
+import { exportToCsv, exportSectionsToCsv, exportSectionsToExcel, formatScore, roundScore } from '@/lib/utils';
 import { StudentProfileDrawer } from '@/components/admin/StudentProfileDrawer';
 import {
   FileSpreadsheet,
@@ -59,6 +59,9 @@ interface TestItem {
   id: string;
   title: string;
   year: number;
+  department?: string;
+  test_type?: string;
+  question_bank?: string;
   duration: number;
   total_marks: number;
   passing_marks: number;
@@ -66,16 +69,20 @@ interface TestItem {
 }
 
 interface MatrixData {
+  year1: { cse: number; csbs: number; aids: number; total: number };
   year2: { cse: number; csbs: number; aids: number; total: number };
   year3: { cse: number; csbs: number; aids: number; total: number };
+  year4: { cse: number; csbs: number; aids: number; total: number };
   total: { cse: number; csbs: number; aids: number; total: number };
 }
 
 interface DeptSummaryItem {
   department: string;
   totalStudents: number;
+  year1Students: number;
   year2Students: number;
   year3Students: number;
+  year4Students: number;
   completed: number;
   notStarted: number;
   inProgress: number;
@@ -84,6 +91,13 @@ interface DeptSummaryItem {
   averagePercentage: number;
   totalViolations: number;
 }
+
+const YEAR_COHORTS = [
+  { yr: 1, key: 'year1' as const, cohortLabel: 'Freshmen', matrixLabel: 'YEAR 1 (Freshman)', hoverRowClass: 'hover:bg-sky-50/40', hoverTextClass: 'hover:text-sky-600' },
+  { yr: 2, key: 'year2' as const, cohortLabel: 'Sophomores', matrixLabel: 'YEAR 2 (Sophomore)', hoverRowClass: 'hover:bg-indigo-50/40', hoverTextClass: 'hover:text-indigo-600' },
+  { yr: 3, key: 'year3' as const, cohortLabel: 'Juniors', matrixLabel: 'YEAR 3 (Junior)', hoverRowClass: 'hover:bg-purple-50/40', hoverTextClass: 'hover:text-purple-600' },
+  { yr: 4, key: 'year4' as const, cohortLabel: 'Seniors', matrixLabel: 'YEAR 4 (Senior)', hoverRowClass: 'hover:bg-amber-50/40', hoverTextClass: 'hover:text-amber-600' },
+] as const;
 
 interface YearSummaryItem {
   year: number;
@@ -162,7 +176,7 @@ export default function AdminReportsPage() {
 
   // Interactive Department Performance Tool State
   const [perfDept, setPerfDept] = useState<'CSE' | 'CSBS' | 'AI&DS'>('CSE');
-  const [perfYear, setPerfYear] = useState<'all' | '2' | '3'>('all');
+  const [perfYear, setPerfYear] = useState<'all' | '1' | '2' | '3' | '4'>('all');
 
   // Modals & Detail Views
   const [selectedStudentForModal, setSelectedStudentForModal] = useState<ReportRow | null>(null);
@@ -178,7 +192,7 @@ export default function AdminReportsPage() {
       const urlStat = sp.get('status');
       const urlSearch = sp.get('search');
 
-      if (urlYear && ['2', '3'].includes(urlYear)) {
+      if (urlYear && ['1', '2', '3', '4'].includes(urlYear)) {
         setFilterYear(urlYear);
         setAppliedYear(urlYear);
       }
@@ -419,7 +433,7 @@ export default function AdminReportsPage() {
 
                 {/* SCORE */}
                 <td className="py-3 px-3 text-right font-black text-emerald-600">
-                  {r.score !== null ? r.score : '—'}
+                  {r.score !== null ? formatScore(r.score) : '—'}
                 </td>
 
                 {/* TOTAL MARKS */}
@@ -483,7 +497,7 @@ export default function AdminReportsPage() {
       Department: r.department,
       Year: r.year,
       Assessment: r.assessment,
-      Score: r.score !== null ? r.score : missing,
+      Score: r.score !== null ? formatScore(r.score) : missing,
       'Total Marks': r.total_marks,
       Percentage: r.percentage !== null ? `${r.percentage}%` : missing === 0 ? '0%' : missing,
       'Time Taken': r.time_taken_formatted,
@@ -565,7 +579,7 @@ export default function AdminReportsPage() {
 
     const totalScore = completedList.reduce((sum, r) => sum + (r.score || 0), 0);
     const totalPct = completedList.reduce((sum, r) => sum + (r.percentage || 0), 0);
-    const avgScore = completed > 0 ? Math.round((totalScore / completed) * 10) / 10 : 0;
+    const avgScore = completed > 0 ? roundScore(totalScore / completed) : 0;
     const avgPct = completed > 0 ? Math.round((totalPct / completed) * 10) / 10 : 0;
 
     let highestScore = 0;
@@ -573,8 +587,8 @@ export default function AdminReportsPage() {
     let avgTimeSecs = 0;
 
     if (completed > 0) {
-      highestScore = Math.max(...completedList.map((r) => r.score || 0));
-      lowestScore = Math.min(...completedList.map((r) => r.score || 0));
+      highestScore = roundScore(Math.max(...completedList.map((r) => r.score || 0)));
+      lowestScore = roundScore(Math.min(...completedList.map((r) => r.score || 0)));
       const totalTime = completedList.reduce((sum, r) => sum + r.time_taken_seconds, 0);
       avgTimeSecs = Math.round(totalTime / completed);
     }
@@ -737,8 +751,10 @@ export default function AdminReportsPage() {
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:border-indigo-500 transition"
             >
               <option value="all">All Years</option>
+              <option value="1">Year 1</option>
               <option value="2">Year 2</option>
               <option value="3">Year 3</option>
+              <option value="4">Year 4</option>
             </select>
           </div>
 
@@ -772,7 +788,7 @@ export default function AdminReportsPage() {
               <option value="all">All Assessments</option>
               {tests.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.title} (Yr {t.year})
+                  {t.title} ({t.department === 'ALL' || !t.department ? 'All Depts' : t.department} • Yr {t.year})
                 </option>
               ))}
             </select>
@@ -914,7 +930,7 @@ export default function AdminReportsPage() {
           {loading ? (
             <div className="h-7 w-12 bg-slate-200 animate-pulse rounded-md" />
           ) : (
-            <div className="text-xl sm:text-2xl font-black text-purple-600">{summary?.averageScore ?? 0}</div>
+            <div className="text-xl sm:text-2xl font-black text-purple-600">{formatScore(summary?.averageScore ?? 0)}</div>
           )}
           <span className="text-[10px] text-purple-400">Mean Marks</span>
         </div>
@@ -977,105 +993,60 @@ export default function AdminReportsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {/* YEAR 2 ROW */}
-              <tr className="hover:bg-indigo-50/40 transition">
-                <td className="py-3 px-4 text-left font-bold font-sans text-slate-800">
-                  <button
-                    onClick={() => handleQuickFilter('2', 'all')}
-                    className="hover:text-indigo-600 transition flex items-center gap-1 cursor-pointer"
-                    title="Filter all Year 2 students"
-                  >
-                    <span>YEAR 2 (Sophomore)</span>
-                    <ChevronRight className="w-3 h-3 text-slate-400" />
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('2', 'CSE')}
-                    className="w-full py-1.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-lg transition cursor-pointer border border-emerald-200/50"
-                    title="View Year 2 CSE Students"
-                  >
-                    {matrix?.year2.cse ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('2', 'CSBS')}
-                    className="w-full py-1.5 px-3 bg-blue-50 hover:bg-blue-100 text-blue-800 font-bold rounded-lg transition cursor-pointer border border-blue-200/50"
-                    title="View Year 2 CSBS Students"
-                  >
-                    {matrix?.year2.csbs ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('2', 'AI&DS')}
-                    className="w-full py-1.5 px-3 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold rounded-lg transition cursor-pointer border border-amber-200/50"
-                    title="View Year 2 AI&DS Students"
-                  >
-                    {matrix?.year2.aids ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4 bg-slate-50/60 font-bold text-slate-900">
-                  <button
-                    onClick={() => handleQuickFilter('2', 'all')}
-                    className="w-full py-1.5 px-3 bg-slate-200/70 hover:bg-slate-300 text-slate-900 font-black rounded-lg transition cursor-pointer"
-                    title="View all Year 2 Students"
-                  >
-                    {matrix?.year2.total ?? 0}
-                  </button>
-                </td>
-              </tr>
-
-              {/* YEAR 3 ROW */}
-              <tr className="hover:bg-purple-50/40 transition">
-                <td className="py-3 px-4 text-left font-bold font-sans text-slate-800">
-                  <button
-                    onClick={() => handleQuickFilter('3', 'all')}
-                    className="hover:text-purple-600 transition flex items-center gap-1 cursor-pointer"
-                    title="Filter all Year 3 students"
-                  >
-                    <span>YEAR 3 (Junior)</span>
-                    <ChevronRight className="w-3 h-3 text-slate-400" />
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('3', 'CSE')}
-                    className="w-full py-1.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-lg transition cursor-pointer border border-emerald-200/50"
-                    title="View Year 3 CSE Students"
-                  >
-                    {matrix?.year3.cse ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('3', 'CSBS')}
-                    className="w-full py-1.5 px-3 bg-blue-50 hover:bg-blue-100 text-blue-800 font-bold rounded-lg transition cursor-pointer border border-blue-200/50"
-                    title="View Year 3 CSBS Students"
-                  >
-                    {matrix?.year3.csbs ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4">
-                  <button
-                    onClick={() => handleQuickFilter('3', 'AI&DS')}
-                    className="w-full py-1.5 px-3 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold rounded-lg transition cursor-pointer border border-amber-200/50"
-                    title="View Year 3 AI&DS Students"
-                  >
-                    {matrix?.year3.aids ?? 0}
-                  </button>
-                </td>
-                <td className="py-3 px-4 bg-slate-50/60 font-bold text-slate-900">
-                  <button
-                    onClick={() => handleQuickFilter('3', 'all')}
-                    className="w-full py-1.5 px-3 bg-slate-200/70 hover:bg-slate-300 text-slate-900 font-black rounded-lg transition cursor-pointer"
-                    title="View all Year 3 Students"
-                  >
-                    {matrix?.year3.total ?? 0}
-                  </button>
-                </td>
-              </tr>
+              {YEAR_COHORTS.map((cohort) => {
+                const rowData = matrix?.[cohort.key];
+                const yrStr = String(cohort.yr);
+                return (
+                  <tr key={cohort.yr} className={`${cohort.hoverRowClass} transition`}>
+                    <td className="py-3 px-4 text-left font-bold font-sans text-slate-800">
+                      <button
+                        onClick={() => handleQuickFilter(yrStr, 'all')}
+                        className={`${cohort.hoverTextClass} transition flex items-center gap-1 cursor-pointer`}
+                        title={`Filter all Year ${cohort.yr} students`}
+                      >
+                        <span>{cohort.matrixLabel}</span>
+                        <ChevronRight className="w-3 h-3 text-slate-400" />
+                      </button>
+                    </td>
+                    <td className="py-3 px-4">
+                      <button
+                        onClick={() => handleQuickFilter(yrStr, 'CSE')}
+                        className="w-full py-1.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold rounded-lg transition cursor-pointer border border-emerald-200/50"
+                        title={`View Year ${cohort.yr} CSE Students`}
+                      >
+                        {rowData?.cse ?? 0}
+                      </button>
+                    </td>
+                    <td className="py-3 px-4">
+                      <button
+                        onClick={() => handleQuickFilter(yrStr, 'CSBS')}
+                        className="w-full py-1.5 px-3 bg-blue-50 hover:bg-blue-100 text-blue-800 font-bold rounded-lg transition cursor-pointer border border-blue-200/50"
+                        title={`View Year ${cohort.yr} CSBS Students`}
+                      >
+                        {rowData?.csbs ?? 0}
+                      </button>
+                    </td>
+                    <td className="py-3 px-4">
+                      <button
+                        onClick={() => handleQuickFilter(yrStr, 'AI&DS')}
+                        className="w-full py-1.5 px-3 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold rounded-lg transition cursor-pointer border border-amber-200/50"
+                        title={`View Year ${cohort.yr} AI&DS Students`}
+                      >
+                        {rowData?.aids ?? 0}
+                      </button>
+                    </td>
+                    <td className="py-3 px-4 bg-slate-50/60 font-bold text-slate-900">
+                      <button
+                        onClick={() => handleQuickFilter(yrStr, 'all')}
+                        className="w-full py-1.5 px-3 bg-slate-200/70 hover:bg-slate-300 text-slate-900 font-black rounded-lg transition cursor-pointer"
+                        title={`View all Year ${cohort.yr} Students`}
+                      >
+                        {rowData?.total ?? 0}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
 
               {/* TOTAL ROW */}
               <tr className="bg-slate-100/70 font-bold text-slate-900 border-t-2 border-slate-200">
@@ -1170,9 +1141,9 @@ export default function AdminReportsPage() {
 
                   <div className="space-y-1 text-[11px] text-slate-600 font-mono">
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Yr 2 / Yr 3:</span>
+                      <span className="text-slate-400">Yr 1 / 2 / 3 / 4:</span>
                       <span>
-                        {d?.year2Students ?? 0} / {d?.year3Students ?? 0}
+                        {d?.year1Students ?? 0} / {d?.year2Students ?? 0} / {d?.year3Students ?? 0} / {d?.year4Students ?? 0}
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1190,7 +1161,7 @@ export default function AdminReportsPage() {
                     <div className="flex justify-between">
                       <span className="text-slate-400">Avg Score (%):</span>
                       <span className="font-bold text-slate-800">
-                        {d?.averageScore ?? 0} ({d?.averagePercentage ?? 0}%)
+                        {formatScore(d?.averageScore ?? 0)} ({d?.averagePercentage ?? 0}%)
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1219,13 +1190,13 @@ export default function AdminReportsPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {([2, 3] as const).map((yr) => {
-              const y = yr === 2 ? yearSummaries?.year2 : yearSummaries?.year3;
-              const isSelected = appliedYear === String(yr);
+            {YEAR_COHORTS.map((cohort) => {
+              const y = yearSummaries?.[cohort.key];
+              const isSelected = appliedYear === String(cohort.yr);
               return (
                 <div
-                  key={yr}
-                  onClick={() => handleQuickFilter(String(yr), appliedDept)}
+                  key={cohort.yr}
+                  onClick={() => handleQuickFilter(String(cohort.yr), appliedDept)}
                   className={`p-4 rounded-2xl border transition-all cursor-pointer ${
                     isSelected
                       ? 'bg-purple-50/60 border-purple-500 shadow-sm ring-1 ring-purple-500'
@@ -1234,7 +1205,7 @@ export default function AdminReportsPage() {
                 >
                   <div className="flex items-center justify-between mb-2">
                     <span className="font-black text-sm text-slate-900">
-                      YEAR {yr} ({yr === 2 ? 'Sophomores' : 'Juniors'})
+                      YEAR {cohort.yr} ({cohort.cohortLabel})
                     </span>
                     <span className="text-[11px] font-bold text-purple-600 font-mono">
                       {y?.totalStudents ?? 0} Students
@@ -1263,7 +1234,7 @@ export default function AdminReportsPage() {
                     <div className="flex justify-between">
                       <span className="text-slate-400">Avg Score:</span>
                       <span className="font-bold text-slate-800">
-                        {y?.averageScore ?? 0} ({y?.averagePercentage ?? 0}%)
+                        {formatScore(y?.averageScore ?? 0)} ({y?.averagePercentage ?? 0}%)
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1312,8 +1283,10 @@ export default function AdminReportsPage() {
               className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-semibold"
             >
               <option value="all">All Years</option>
+              <option value="1">Year 1</option>
               <option value="2">Year 2</option>
               <option value="3">Year 3</option>
+              <option value="4">Year 4</option>
             </select>
 
             <button
@@ -1324,10 +1297,10 @@ export default function AdminReportsPage() {
                     Year: perfYear === 'all' ? 'All Years' : `Year ${perfYear}`,
                     'Number of Students': perfData.numStudents,
                     Completed: perfData.completed,
-                    'Average Score': perfData.avgScore,
+                    'Average Score': formatScore(perfData.avgScore),
                     'Average Percentage': `${perfData.avgPct}%`,
-                    'Highest Score': perfData.highestScore,
-                    'Lowest Score': perfData.lowestScore,
+                    'Highest Score': formatScore(perfData.highestScore),
+                    'Lowest Score': formatScore(perfData.lowestScore),
                     'Average Completion Time': perfData.avgTime,
                     'Total Violations': perfData.totalViolations,
                     'Terminated Students': perfData.terminated,
@@ -1360,14 +1333,14 @@ export default function AdminReportsPage() {
           <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60">
             <span className="text-[10px] text-slate-400 font-sans block mb-1">Average Score</span>
             <span className="text-lg font-black text-purple-600">
-              {perfData.avgScore} ({perfData.avgPct}%)
+              {formatScore(perfData.avgScore)} ({perfData.avgPct}%)
             </span>
           </div>
 
           <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60">
             <span className="text-[10px] text-slate-400 font-sans block mb-1">High / Low Score</span>
             <span className="text-lg font-black text-indigo-600">
-              {perfData.highestScore} / {perfData.lowestScore}
+              {formatScore(perfData.highestScore)} / {formatScore(perfData.lowestScore)}
             </span>
           </div>
 
@@ -1602,7 +1575,7 @@ export default function AdminReportsPage() {
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60">
                 <span className="text-[10px] text-slate-400 font-sans block mb-1">Score / Total</span>
                 <span className="text-lg font-black text-emerald-600">
-                  {selectedStudentForModal.score !== null ? selectedStudentForModal.score : '—'} / {selectedStudentForModal.total_marks}
+                  {selectedStudentForModal.score !== null ? formatScore(selectedStudentForModal.score) : '—'} / {selectedStudentForModal.total_marks}
                 </span>
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60">

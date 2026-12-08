@@ -153,8 +153,10 @@ export interface Test {
   description: string;
   code?: string;
   assessment_code?: string;
-  year?: number; // 2 or 3 (Academic Year restriction)
-  test_type?: 'coding' | 'mcq';
+  year?: number; // 1, 2, 3, or 4 (Academic Year restriction)
+  department?: string; // 'CSE' | 'AI&DS' | 'CSBS' | 'ALL'
+  question_bank?: string; // Question bank identifier (e.g. 'default', 'coding_bank', 'mcq_bank', 'both_bank', 'import:<id>', 'custom')
+  test_type?: 'coding' | 'mcq' | 'both';
   question_count?: number; // Configured number of questions to assign from pool
   duration_minutes: number;
   duration_seconds?: number;
@@ -170,6 +172,7 @@ export interface Test {
   calculated_status?: string;
   scoring_config?: ScoringConfig;
   questions?: TestQuestion[];
+  question_ids?: string[];
   created_at?: string;
 }
 

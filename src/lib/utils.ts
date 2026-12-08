@@ -13,6 +13,81 @@ export const MAX_PROCTORING_VIOLATIONS = 3;
 export const ACADEMIC_YEARS = [1, 2, 3, 4] as const;
 export type AcademicYear = (typeof ACADEMIC_YEARS)[number];
 
+// Departments supported for test assignment
+export const TEST_DEPARTMENTS = ['CSE', 'AI&DS', 'CSBS', 'ALL'] as const;
+export type TestDepartment = (typeof TEST_DEPARTMENTS)[number];
+
+export const ELIGIBLE_STUDENT_DEPARTMENTS = ['CSE', 'AI&DS', 'CSBS'] as const;
+
+export const ASSESSMENT_TYPES = [
+  { value: 'coding', label: 'Python' },
+  { value: 'mcq', label: 'MCQ' },
+  { value: 'both', label: 'Both (Python + MCQ)' },
+] as const;
+export type AssessmentType = 'coding' | 'mcq' | 'both';
+
+export function normalizeDepartment(dept: unknown): string {
+  const raw = String(dept ?? '').trim().toUpperCase();
+  if (
+    !raw ||
+    raw === 'ALL' ||
+    raw === 'ALL DEPARTMENTS' ||
+    raw === 'ALL_DEPARTMENTS' ||
+    raw === 'ALL-DEPARTMENTS'
+  ) {
+    return 'ALL';
+  }
+  if (raw === 'AIDS' || raw === 'AI&DS' || raw === 'AI & DS' || raw === 'AI-DS') {
+    return 'AI&DS';
+  }
+  if (raw === 'CSE' || raw === 'CSBS') {
+    return raw;
+  }
+  return raw;
+}
+
+export function isValidTestDepartment(dept: unknown): boolean {
+  const norm = normalizeDepartment(dept);
+  return (TEST_DEPARTMENTS as readonly string[]).includes(norm);
+}
+
+export function isDepartmentEligible(studentDept: unknown, testDept: unknown): boolean {
+  const normalizedTestDept = normalizeDepartment(testDept);
+  if (normalizedTestDept === 'ALL') return true;
+  const rawStudent = String(studentDept ?? '').trim();
+  if (!rawStudent) return false;
+  const normalizedStudentDept = normalizeDepartment(rawStudent);
+  if (!normalizedStudentDept || normalizedStudentDept === 'ALL') return false;
+  return normalizedStudentDept === normalizedTestDept;
+}
+
+export function formatDepartmentLabel(dept: unknown): string {
+  const norm = normalizeDepartment(dept);
+  return norm === 'ALL' ? 'All Departments' : norm;
+}
+
+export function departmentBadgeClasses(dept: unknown): string {
+  const norm = normalizeDepartment(dept);
+  if (norm === 'CSE') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (norm === 'AI&DS') return 'bg-amber-50 text-amber-700 border-amber-200';
+  if (norm === 'CSBS') return 'bg-blue-50 text-blue-700 border-blue-200';
+  return 'bg-slate-100 text-slate-700 border-slate-200';
+}
+
+export function normalizeTestType(testType: unknown): AssessmentType {
+  const raw = String(testType ?? '').trim().toLowerCase();
+  if (raw === 'mcq') return 'mcq';
+  if (raw === 'both' || raw === 'mixed' || raw === 'python+mcq') return 'both';
+  return 'coding';
+}
+
+export function formatTestTypeLabel(testType: unknown): string {
+  const norm = normalizeTestType(testType);
+  if (norm === 'mcq') return 'MCQ';
+  if (norm === 'both') return 'Python + MCQ';
+  return 'Python';
+}
+
 export function isAcademicYear(year: unknown): year is AcademicYear {
   return (ACADEMIC_YEARS as readonly number[]).includes(Number(year));
 }
@@ -40,6 +115,19 @@ export function formatTimeSeconds(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+/** Normalize numeric scores to two decimal places to avoid IEEE 754 floating-point drift. */
+export function roundScore(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const rounded = Number(n.toFixed(2));
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/** Format a numeric score consistently to two decimal places for UI and exports. */
+export function formatScore(value: unknown): string {
+  return roundScore(value).toFixed(2);
 }
 
 export function formatDateTime(isoString: string): string {

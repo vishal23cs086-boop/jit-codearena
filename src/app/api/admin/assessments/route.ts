@@ -1,13 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAssessmentsFromDb, createAssessmentInDb } from '@/lib/turso';
+import { normalizeDepartment } from '@/lib/utils';
 
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const includeArchived = searchParams.get('includeArchived') === 'true';
     const yearParam = searchParams.get('year');
+    const deptParam = searchParams.get('department');
     const tests = await getAssessmentsFromDb(includeArchived);
-    const filtered = yearParam ? tests.filter((t) => t.year === Number(yearParam)) : tests;
+    const filtered = tests.filter((t) => {
+      if (yearParam && yearParam !== 'all' && t.year !== Number(yearParam)) return false;
+      if (deptParam && deptParam !== 'all') {
+        const targetDept = normalizeDepartment(deptParam);
+        const testDept = normalizeDepartment(t.department);
+        if (targetDept === 'SHARED' || targetDept === 'ALL') {
+          if (testDept !== 'ALL') return false;
+        } else if (testDept !== targetDept && testDept !== 'ALL') {
+          return false;
+        }
+      }
+      return true;
+    });
     return NextResponse.json({
       success: true,
       assessments: filtered,
@@ -48,8 +62,17 @@ export async function POST(req: NextRequest) {
       endAt,
       status,
       year,
+      department,
+      question_bank,
+      questionBank,
+      test_type,
+      testType,
+      assessment_type,
+      assessmentType,
       question_count,
       questionCount,
+      question_ids,
+      questionIds,
       questions,
     } = body;
 
@@ -72,6 +95,9 @@ export async function POST(req: NextRequest) {
     const normalizedStart = start_time || start_at || startAt;
     const normalizedEnd = end_time || end_at || endAt;
     const normalizedQuestionCount = question_count !== undefined ? Number(question_count) : questionCount !== undefined ? Number(questionCount) : undefined;
+    const normalizedBank = question_bank ?? questionBank;
+    const normalizedType = test_type ?? testType ?? assessment_type ?? assessmentType;
+    const normalizedQuestionIds = Array.isArray(question_ids) ? question_ids : Array.isArray(questionIds) ? questionIds : undefined;
 
     const created = await createAssessmentInDb({
       title: title || '',
@@ -85,7 +111,11 @@ export async function POST(req: NextRequest) {
       end_time: normalizedEnd,
       status: status || 'draft',
       year: year !== undefined ? Number(year) : 2,
+      department: department ?? 'ALL',
+      question_bank: normalizedBank,
+      test_type: normalizedType,
       question_count: normalizedQuestionCount,
+      question_ids: normalizedQuestionIds,
       questions: questions || [],
     });
 

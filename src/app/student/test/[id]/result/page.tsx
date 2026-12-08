@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import confetti from 'canvas-confetti';
 import { useAuth } from '@/context/AuthContext';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { formatScore } from '@/lib/utils';
 import {
   Award,
   CheckCircle2,
@@ -24,6 +25,7 @@ import {
 interface QuestionResultItem {
   question_id: string;
   question_order: number;
+  question_type?: 'coding' | 'mcq' | string;
   title?: string;
   question_text?: string;
   topic?: string;
@@ -45,7 +47,7 @@ interface AssessmentResultData {
   attempt_id: string;
   test_id: string;
   test_title: string;
-  test_type?: 'coding' | 'mcq' | string;
+  test_type?: 'coding' | 'mcq' | 'both' | string;
   student_id: string;
   register_number: string;
   full_name: string;
@@ -209,7 +211,7 @@ export default function TestResultPage() {
         <div className="glass-card-hover rounded-2xl p-4 text-center border border-slate-200/90 bg-white">
           <span className="text-[11px] text-slate-500 font-medium block mb-1">Final Score</span>
           <div className={`text-2xl font-black ${result.status === 'terminated' ? 'text-rose-600' : 'text-emerald-600'}`}>
-            {result.score.toFixed(1)}
+            {formatScore(result.score)}
           </div>
           <span className="text-[10px] text-slate-400">out of {result.total_marks}</span>
         </div>
@@ -343,14 +345,62 @@ export default function TestResultPage() {
                   <tr className="border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider bg-slate-50">
                     <th className="py-3 px-3">#</th>
                     <th className="py-3 px-4">Question Title</th>
-                    <th className="py-3 px-3">Topic</th>
+                    <th className="py-3 px-3">Topic / Type</th>
                     <th className="py-3 px-3">Difficulty</th>
-                    <th className="py-3 px-3 text-center">Status</th>
+                    <th className="py-3 px-3 text-center">Status / Response</th>
                     <th className="py-3 px-4 text-right">Score Earned</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-mono">
                   {result.questions.map((q, idx) => {
+                    const isMcqItem = q.question_type === 'mcq' || q.selected_option !== undefined || q.correct_answer !== undefined;
+                    if (isMcqItem) {
+                      const studentAns = q.selected_option;
+                      const correctAns = q.correct_answer;
+                      const isCorrect = q.is_correct ?? (Boolean(studentAns) && studentAns === correctAns);
+                      const qMarks = q.max_marks ?? q.marks ?? 2;
+                      const earned = q.marks_awarded ?? q.score ?? (isCorrect ? qMarks : 0);
+                      return (
+                        <tr key={q.question_id || idx} className="hover:bg-slate-50 transition">
+                          <td className="py-3 px-3 text-slate-400 font-bold">{q.question_order || idx + 1}</td>
+                          <td className="py-3 px-4 font-sans font-semibold text-slate-900 max-w-md">
+                            <span className="line-clamp-2">{q.title || q.question_text}</span>
+                          </td>
+                          <td className="py-3 px-3 font-sans">
+                            <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200 font-bold">
+                              MCQ
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 font-sans capitalize text-slate-600">{q.difficulty || 'Medium'}</td>
+                          <td className="py-3 px-3 text-center font-sans">
+                            <div className="flex flex-col items-center gap-0.5">
+                              {!studentAns ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                                  Unattempted
+                                </span>
+                              ) : isCorrect ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-semibold border border-emerald-200">
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  Option {studentAns} (Correct)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[10px] font-semibold border border-rose-200">
+                                  <XCircle className="w-3 h-3 text-rose-600" />
+                                  Option {studentAns} (Key: {correctAns || '—'})
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-bold font-mono">
+                            <span className={earned > 0 ? 'text-emerald-600' : 'text-slate-400'}>
+                              {formatScore(earned)}
+                            </span>{' '}
+                            <span className="text-slate-400 font-normal">/ {qMarks}</span>
+                          </td>
+                        </tr>
+                      );
+                    }
+
                     const isAccepted = q.status === 'Accepted' || q.status === 'SUCCESS' || (q.score ?? 0) > 0;
                     return (
                       <tr key={q.question_id || idx} className="hover:bg-slate-50 transition">
@@ -360,7 +410,7 @@ export default function TestResultPage() {
                         </td>
                         <td className="py-3 px-3 font-sans text-slate-600">
                           <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-                            {q.topic || 'Algorithms'}
+                            {q.topic || 'Python'}
                           </span>
                         </td>
                         <td className="py-3 px-3 font-sans capitalize text-slate-600">
@@ -398,7 +448,7 @@ export default function TestResultPage() {
                         </td>
                         <td className="py-3 px-4 text-right font-bold font-mono">
                           <span className={(q.score ?? 0) > 0 ? 'text-emerald-600' : 'text-slate-400'}>
-                            {q.score ?? 0}
+                            {formatScore(q.score ?? 0)}
                           </span>{' '}
                           <span className="text-slate-400 font-normal">/ {q.marks ?? 25}</span>
                         </td>

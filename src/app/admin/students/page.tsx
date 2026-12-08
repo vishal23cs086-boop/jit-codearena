@@ -30,6 +30,8 @@ import {
 } from 'lucide-react';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { StudentProfileDrawer } from '@/components/admin/StudentProfileDrawer';
+import { BulkStudentImportModal } from '@/components/admin/BulkStudentImportModal';
+import { normalizeDepartment } from '@/lib/utils';
 
 const DEPARTMENTS = ['CSE', 'AI&DS', 'ECE', 'MECH', 'CIVIL', 'CSBS'];
 const YEARS = [1, 2, 3, 4];
@@ -134,6 +136,7 @@ export default function StudentManagementPage() {
 
   // Master Roster Import Modal State
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showBulkImportModal, setShowBulkImportModal] = useState(false);
   const [importPreview, setImportPreview] = useState<any>(null);
   const [importing, setImporting] = useState(false);
 
@@ -174,7 +177,7 @@ export default function StudentManagementPage() {
   const fetchStudentsList = async () => {
     try {
       setLoading(true);
-      const res = await fetch(`/api/admin/students?_t=${Date.now()}`, { cache: 'no-store' });
+      const res = await fetch(`/api/admin/students?includeArchived=true&_t=${Date.now()}`, { cache: 'no-store' });
       const json = await res.json();
       if (json.success && Array.isArray(json.students)) {
         if (json.students.length === 0) {
@@ -521,16 +524,20 @@ export default function StudentManagementPage() {
       const term = searchTerm.toLowerCase();
       const matchesSearch =
         s.register_number.toLowerCase().includes(term) ||
-        s.full_name.toLowerCase().includes(term);
+        s.full_name.toLowerCase().includes(term) ||
+        (s.email && s.email.toLowerCase().includes(term));
 
-      const matchesDept = deptFilter === 'all' || s.department === deptFilter;
+      const matchesDept =
+        deptFilter === 'all' || normalizeDepartment(s.department) === normalizeDepartment(deptFilter);
       const matchesYear = yearFilter === 'all' || s.year === Number(yearFilter);
       const matchesSection = sectionFilter === 'all' || s.section === sectionFilter;
 
+      const isArchived = Boolean(s.is_archived || s.status === 'archived');
       let matchesStatus = true;
-      if (statusFilter === 'active') matchesStatus = s.status === 'active';
-      else if (statusFilter === 'disabled') matchesStatus = s.status === 'disabled';
-      else if (statusFilter === 'archived') matchesStatus = s.status === 'archived' || s.is_archived;
+      if (statusFilter === 'all') matchesStatus = !isArchived;
+      else if (statusFilter === 'active') matchesStatus = s.status === 'active' && !isArchived;
+      else if (statusFilter === 'disabled') matchesStatus = s.status === 'disabled' && !isArchived;
+      else if (statusFilter === 'archived') matchesStatus = isArchived;
 
       return matchesSearch && matchesDept && matchesYear && matchesSection && matchesStatus;
     });
@@ -603,6 +610,14 @@ export default function StudentManagementPage() {
             title="Refresh student records"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            onClick={() => setShowBulkImportModal(true)}
+            className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-sm shadow-blue-600/20 flex items-center gap-2 transition cursor-pointer"
+            title="Import students via Excel (.xlsx), CSV, or PDF with editable preview & templates"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Bulk Import (Excel / CSV / PDF)</span>
           </button>
           <button
             onClick={handleOpenImportModal}
@@ -1040,7 +1055,7 @@ export default function StudentManagementPage() {
               className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 rounded-xl transition flex items-center gap-1.5"
             >
               <UserX className="w-3.5 h-3.5" />
-              <span>Disable Accounts</span>
+              <span>Deactivate Selected</span>
             </button>
 
             <button
@@ -1577,13 +1592,13 @@ export default function StudentManagementPage() {
 
             <div className="text-center space-y-1">
               <h3 className="text-base font-bold text-slate-900">
-                {bulkAction === 'disable' && `Disable ${selectedIds.length} students?`}
+                {bulkAction === 'disable' && `Deactivate ${selectedIds.length} students?`}
                 {bulkAction === 'enable' && `Enable ${selectedIds.length} students?`}
                 {bulkAction === 'archive' && `Archive ${selectedIds.length} students?`}
               </h3>
               <p className="text-xs text-slate-500">
                 {bulkAction === 'disable' &&
-                  'Disabled students will no longer be permitted to log in or start assessments until re-enabled.'}
+                  'Deactivated students cannot log in or start new assessments, while all past assessment attempts, submissions, scores, and historical records remain preserved.'}
                 {bulkAction === 'enable' &&
                   'Selected candidate accounts will be restored to active institutional standing.'}
                 {bulkAction === 'archive' &&
@@ -1732,6 +1747,16 @@ export default function StudentManagementPage() {
           </div>
         </div>
       )}
+
+      <BulkStudentImportModal
+        isOpen={showBulkImportModal}
+        onClose={() => setShowBulkImportModal(false)}
+        onImported={(message) => {
+          showToast('success', `✓ ${message}`);
+          fetchStudentsList();
+          fetchStudentStats();
+        }}
+      />
 
       {/* Master Student Roster Import Modal */}
       {showImportModal && (

@@ -1,13 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { executePython, runTestCases } from '@/lib/judge0/client';
+import {
+  checkExecutionRateLimit,
+  executeCode,
+  executeSampleTests,
+  MAX_SOURCE_CODE_BYTES,
+  MAX_STDIN_BYTES,
+  normalizeMemoryLimitKb,
+  resolveRequestedLanguage,
+} from '@/lib/execution';
+import {
+  buildServiceUnavailableResponse,
+  createExecutionJob,
+  finalizeRunCustomResult,
+  finalizeRunSampleResult,
+} from '@/lib/execution/jobs';
 import { getStudentSession } from '@/lib/session';
-import { recordCodeExecutionInDb, recordActivityLogInDb, getTursoClient } from '@/lib/turso';
-import { TestCase } from '@/types';
+import { getTursoClient, verifyQuestionForStudentAttempt } from '@/lib/turso';
+import type { TestCase } from '@/types';
+
+export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { code, input, customInput, isCustom, timeLimitMs, questionId, attemptId } = body;
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+    }
+
+    const {
+      code,
+      input,
+      customInput,
+      isCustom,
+      timeLimitMs,
+      questionId,
+      attemptId,
+      languageId,
+      language,
+    } = body;
 
     // Identity comes only from the signed session cookie
     const session = await getStudentSession(req);
@@ -16,13 +46,32 @@ export async function POST(req: NextRequest) {
     }
     const studentId = session.id;
 
-    if (typeof code !== 'string' || !questionId) {
+    if (typeof code !== 'string' || !questionId || typeof questionId !== 'string') {
       return NextResponse.json({ error: 'Code and question are required' }, { status: 400 });
     }
 
+    if (Buffer.byteLength(code, 'utf8') > MAX_SOURCE_CODE_BYTES) {
+      return NextResponse.json(
+        { error: `Source code exceeds maximum allowed size (${MAX_SOURCE_CODE_BYTES / 1024} KB).` },
+        { status: 413 }
+      );
+    }
+
+    const rate = checkExecutionRateLimit(`run:${studentId}`, 20, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: 'Too many code execution requests. Please wait a moment before running again.' },
+        { status: 429, headers: { 'Retry-After': String(rate.retryAfterSec) } }
+      );
+    }
+
     // 1. Authoritative Attempt & Question Validation
-    const { verifyQuestionForStudentAttempt } = await import('@/lib/turso');
-    const verification = await verifyQuestionForStudentAttempt(studentId, questionId, attemptId, session.session_version);
+    const verification = await verifyQuestionForStudentAttempt(
+      studentId,
+      questionId,
+      attemptId,
+      session.session_version
+    );
     if (!verification.valid) {
       return NextResponse.json(
         {
@@ -33,242 +82,178 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Custom-input runs use the student's own input; still cap the time a caller can request
-    let timeLimitSec = Math.min(5000, Math.max(100, Number(timeLimitMs) || 2000)) / 1000;
-    const isCustomRun = Boolean(
-      isCustom ||
-      (typeof customInput === 'string' && customInput.trim() !== '') ||
-      (body.tab === 'custom')
-    );
-
-    // 2. Execution path A: Custom Input Execution
-    if (isCustomRun) {
-      const stdinToUse = typeof customInput === 'string' ? customInput : (input || '');
-      const result = await executePython(code, stdinToUse, timeLimitSec);
-
-      const execStatus = result.status.description;
-      const isJudge0Down = execStatus === 'JUDGE0_UNAVAILABLE' || execStatus === 'CONFIGURATION_ERROR';
-
-      if (isJudge0Down) {
-        return NextResponse.json(
-          {
-            success: false,
-            status: 'Execution Error',
-            isExecutionServiceError: true,
-            error: 'Code execution service is temporarily unavailable. Your assessment attempt remains active. Please try again.',
-            message: 'Code execution service is temporarily unavailable. Your assessment attempt remains active. Please try again.',
-          },
-          { status: 503 }
-        );
+    // 2. Resolve & verify requested language against the configured provider
+    const langRes = await resolveRequestedLanguage(languageId, language);
+    if (!langRes.ok) {
+      if (langRes.reason === 'invalid') {
+        return NextResponse.json({ error: langRes.error }, { status: 400 });
       }
-
-      const timeMs = Math.round(parseFloat(result.time || '0.05') * 1000);
-      const memoryKb = result.memory || 3400;
-
-      let recorded: { id: string; execution_number: number } | undefined;
-      if (studentId) {
-        recorded = await recordCodeExecutionInDb({
-          student_id: studentId,
-          attempt_id: attemptId || null,
-          question_id: questionId || null,
-          source_code: code,
-          language: 'python',
-          execution_status: execStatus,
-          execution_time: timeMs,
-          memory_used: memoryKb,
-          stdout: result.stdout,
-          stderr: result.stderr,
-          compile_output: result.compile_output,
-        }).catch((err) => {
-          console.warn('Execution audit log notice:', err);
-          return undefined;
-        });
-
-        await recordActivityLogInDb({
-          test_id: attemptId ? attemptId.replace(/^att-/, '').split('-')[0] : null,
-          student_id: studentId,
-          event_type: 'CODE_RUN',
-          description: `Candidate executed code (custom input) for question ${questionId || 'unknown'}. Status: ${execStatus}`,
-          metadata: { questionId, status: execStatus, timeMs, memoryKb },
-        }).catch(() => {});
-      }
-
-      const isSuccess = execStatus === 'SUCCESS' || execStatus === 'Accepted';
-
-      return NextResponse.json({
-        success: isSuccess,
-        status: execStatus,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        compile_output: result.compile_output,
-        timeMs,
-        memoryKb,
-        executionId: recorded?.id,
-        executionNumber: recorded?.execution_number,
-      });
+      const unavail = buildServiceUnavailableResponse(langRes.error);
+      return NextResponse.json(unavail.payload, { status: unavail.statusCode });
     }
+    const resolvedLang = langRes.language;
 
-    // 3. Execution path B: Standard "Run Code" evaluating across all configured 3 test cases
+    // 3. Load question limits & test cases from Turso
+    let dbTimeLimitMs = Math.min(10000, Math.max(500, Number(timeLimitMs) || 2000));
+    let memoryLimitKb = 131072;
     let allTestCases: TestCase[] = [];
+
     try {
-      if (questionId) {
-        const client = getTursoClient();
-        const qRes = await client.execute({
-          sql: 'SELECT test_cases, time_limit FROM questions WHERE id = ? LIMIT 1',
-          args: [questionId],
-        });
-        if (qRes.rows.length > 0 && qRes.rows[0].test_cases) {
-          allTestCases = JSON.parse(String(qRes.rows[0].test_cases));
-          timeLimitSec = Number(qRes.rows[0].time_limit || 2000) / 1000;
+      const client = getTursoClient();
+      const qRes = await client.execute({
+        sql: 'SELECT test_cases, time_limit, memory_limit FROM questions WHERE id = ? LIMIT 1',
+        args: [questionId],
+      });
+      if (qRes.rows.length > 0) {
+        const row = qRes.rows[0] as Record<string, unknown>;
+        if (row.test_cases) {
+          allTestCases = JSON.parse(String(row.test_cases));
         }
+        dbTimeLimitMs = Math.min(10000, Math.max(500, Number(row.time_limit || 2000)));
+        memoryLimitKb = normalizeMemoryLimitKb(row.memory_limit, 131072);
       }
     } catch (err) {
       console.warn('Notice loading question test cases for run:', err);
     }
 
-    // Fallback single run if question has no test cases configured
-    if (allTestCases.length === 0) {
-      const fallbackResult = await executePython(code, input || '', timeLimitSec);
-      const execStatus = fallbackResult.status.description;
-      const timeMs = Math.round(parseFloat(fallbackResult.time || '0.05') * 1000);
-      const memoryKb = fallbackResult.memory || 3400;
+    const isCustomRun = Boolean(
+      isCustom ||
+        (typeof customInput === 'string' && customInput.trim() !== '') ||
+        body.tab === 'custom'
+    );
 
-      let recorded: { id: string; execution_number: number } | undefined;
-      if (studentId) {
-        recorded = await recordCodeExecutionInDb({
-          student_id: studentId,
-          attempt_id: attemptId || null,
-          question_id: questionId || null,
-          source_code: code,
-          language: 'python',
-          execution_status: execStatus,
-          execution_time: timeMs,
-          memory_used: memoryKb,
-          stdout: fallbackResult.stdout,
-          stderr: fallbackResult.stderr,
-          compile_output: fallbackResult.compile_output,
-        }).catch(() => undefined);
+    // Run Code MUST NEVER execute hidden test cases
+    const publicTestCases = allTestCases.filter((tc) => !tc.is_hidden);
+
+    // 4. Execution path A: Custom input (or fallback when no public sample cases exist)
+    if (isCustomRun || publicTestCases.length === 0) {
+      const stdinToUse = isCustomRun
+        ? typeof customInput === 'string'
+          ? customInput
+          : typeof input === 'string'
+          ? input
+          : ''
+        : typeof input === 'string'
+        ? input
+        : '';
+
+      if (Buffer.byteLength(stdinToUse, 'utf8') > MAX_STDIN_BYTES) {
+        return NextResponse.json(
+          { error: `Standard input exceeds maximum allowed size (${MAX_STDIN_BYTES / 1024} KB).` },
+          { status: 413 }
+        );
       }
 
-      return NextResponse.json({
-        success: execStatus === 'SUCCESS' || execStatus === 'Accepted',
-        status: execStatus,
-        stdout: fallbackResult.stdout,
-        stderr: fallbackResult.stderr,
-        compile_output: fallbackResult.compile_output,
-        timeMs,
-        memoryKb,
-        executionId: recorded?.id,
-        executionNumber: recorded?.execution_number,
-      });
-    }
-
-    // Execute across all test cases (exactly 3 test cases)
-    const execSummary = await runTestCases(code, allTestCases, false, timeLimitSec * 1000);
-
-    // Judge0 Failure Handling (401, 403, 429, 500, 502, 503, 504)
-    if (execSummary.overallStatus === 'Execution Error') {
-      return NextResponse.json(
-        {
-          success: false,
-          status: 'Execution Error',
-          isExecutionServiceError: true,
-          error: execSummary.errorDetails || 'Code execution service is temporarily unavailable. Your assessment attempt remains active. Please try again.',
-          message: execSummary.errorDetails || 'Code execution service is temporarily unavailable. Your assessment attempt remains active. Please try again.',
-        },
-        { status: 503 }
-      );
-    }
-
-    // Sanitize test cases for student: hidden test case input/output must remain secret
-    const sanitizedResults = execSummary.results.map((r, idx) => {
-      const originalCase = allTestCases[idx];
-      const isHidden = Boolean(r.is_hidden || originalCase?.is_hidden);
-      if (isHidden) {
-        return {
-          test_case_id: r.test_case_id || `tc-${idx + 1}`,
-          is_hidden: true,
-          passed: r.passed,
-          execution_time_ms: r.execution_time_ms,
-          memory_kb: r.memory_kb,
-          error: r.error,
-        };
-      }
-      return {
-        test_case_id: r.test_case_id || `tc-${idx + 1}`,
-        is_hidden: false,
-        passed: r.passed,
-        input: r.input || originalCase?.input,
-        expected_output: r.expected_output || originalCase?.expected_output,
-        actual_output: r.actual_output,
-        execution_time_ms: r.execution_time_ms,
-        memory_kb: r.memory_kb,
-        error: r.error,
-      };
-    });
-
-    // Determine representative stdout and stderr
-    const firstFailedCase = execSummary.results.find((r) => !r.passed && !r.is_hidden);
-    const firstStdout = firstFailedCase?.actual_output ?? execSummary.results[0]?.actual_output ?? '';
-    const firstStderr = execSummary.results.find((r) => r.error)?.error ?? null;
-
-    // Record in code_executions audit trail
-    let recorded: { id: string; execution_number: number } | undefined;
-    if (studentId) {
-      recorded = await recordCodeExecutionInDb({
-        student_id: studentId,
-        attempt_id: attemptId || null,
-        question_id: questionId || null,
-        source_code: code,
-        language: 'python',
-        execution_status: execSummary.overallStatus,
-        test_cases_passed: execSummary.testCasesPassed,
-        test_cases_failed: execSummary.totalTestCases - execSummary.testCasesPassed,
-        execution_time: execSummary.averageTimeMs,
-        memory_used: execSummary.maxMemoryKb,
-        stdout: firstStdout,
-        stderr: firstStderr,
-      }).catch((err) => {
-        console.warn('Execution audit log notice:', err);
-        return undefined;
+      const result = await executeCode({
+        sourceCode: code,
+        languageId: resolvedLang.id,
+        stdin: stdinToUse,
+        timeLimitMs: dbTimeLimitMs,
+        memoryLimitKb,
       });
 
-      await recordActivityLogInDb({
-        test_id: attemptId ? attemptId.replace(/^att-/, '').split('-')[0] : null,
-        student_id: studentId,
-        event_type: 'CODE_RUN',
-        description: `Candidate executed code for question ${questionId || 'unknown'}. Status: ${execSummary.overallStatus} (${execSummary.testCasesPassed}/${execSummary.totalTestCases} test cases passed)`,
-        metadata: {
+      if ((result.status === 'IN_QUEUE' || result.status === 'PROCESSING') && result.token) {
+        const jobCreated = await createExecutionJob({
+          mode: 'run_custom',
+          studentId,
+          attemptId: attemptId || null,
           questionId,
-          status: execSummary.overallStatus,
-          testCasesPassed: execSummary.testCasesPassed,
-          totalTestCases: execSummary.totalTestCases,
-          timeMs: execSummary.averageTimeMs,
-          memoryKb: execSummary.maxMemoryKb,
-          executionId: recorded?.id,
-          executionNumber: recorded?.execution_number,
-        },
-      }).catch(() => {});
+          languageId: resolvedLang.id,
+          languageKey: resolvedLang.key,
+          sourceCode: code,
+          timeLimitMs: dbTimeLimitMs,
+          memoryLimitKb,
+          provider: langRes.providerId,
+          judge0Tokens: [result.token],
+          caseMeta: [],
+        });
+
+        if (jobCreated.ok) {
+          return NextResponse.json(
+            {
+              success: true,
+              pending: true,
+              jobId: jobCreated.jobId,
+              status: 'PENDING',
+              language: resolvedLang.key,
+              languageId: resolvedLang.id,
+            },
+            { status: 202 }
+          );
+        }
+      }
+
+      const finalized = await finalizeRunCustomResult({
+        studentId,
+        attemptId: attemptId || null,
+        questionId,
+        sourceCode: code,
+        languageId: resolvedLang.id,
+        languageKey: resolvedLang.key,
+        result,
+      });
+
+      return NextResponse.json(finalized.payload, { status: finalized.statusCode });
     }
 
-    return NextResponse.json({
-      success: execSummary.allPassed,
-      status: execSummary.overallStatus,
-      passedCases: execSummary.testCasesPassed,
-      totalCases: execSummary.totalTestCases,
-      caseResults: sanitizedResults,
-      stdout: firstStdout,
-      stderr: firstStderr,
-      timeMs: execSummary.averageTimeMs,
-      memoryKb: execSummary.maxMemoryKb,
-      executionId: recorded?.id,
-      executionNumber: recorded?.execution_number,
+    // 5. Execution path B: Sample / Public test cases only (never hidden cases)
+    const batchRes = await executeSampleTests({
+      sourceCode: code,
+      languageId: resolvedLang.id,
+      cases: publicTestCases.map((tc) => ({
+        id: tc.id,
+        stdin: tc.input || '',
+        isHidden: false,
+      })),
+      timeLimitMs: dbTimeLimitMs,
+      memoryLimitKb,
     });
+
+    if (batchRes.pending && batchRes.tokens.length > 0) {
+      const jobCreated = await createExecutionJob({
+        mode: 'run_sample',
+        studentId,
+        attemptId: attemptId || null,
+        questionId,
+        languageId: resolvedLang.id,
+        languageKey: resolvedLang.key,
+        sourceCode: code,
+        timeLimitMs: dbTimeLimitMs,
+        memoryLimitKb,
+        provider: langRes.providerId,
+        judge0Tokens: batchRes.tokens,
+        caseMeta: publicTestCases,
+      });
+
+      if (jobCreated.ok) {
+        return NextResponse.json(
+          {
+            success: true,
+            pending: true,
+            jobId: jobCreated.jobId,
+            status: 'PENDING',
+            language: resolvedLang.key,
+            languageId: resolvedLang.id,
+          },
+          { status: 202 }
+        );
+      }
+    }
+
+    const finalized = await finalizeRunSampleResult({
+      studentId,
+      attemptId: attemptId || null,
+      questionId,
+      sourceCode: code,
+      languageId: resolvedLang.id,
+      languageKey: resolvedLang.key,
+      publicTestCases,
+      execResults: batchRes.results,
+    });
+
+    return NextResponse.json(finalized.payload, { status: finalized.statusCode });
   } catch (error) {
     console.error('Run code error:', error);
-    return NextResponse.json(
-      { error: 'Failed to execute code' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Failed to execute code' }, { status: 500 });
   }
 }

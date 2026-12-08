@@ -17,7 +17,13 @@ import {
   Layers,
   Sparkles,
 } from 'lucide-react';
-import { ordinalYear } from '@/lib/utils';
+import {
+  ordinalYear,
+  isDepartmentEligible,
+  formatDepartmentLabel,
+  departmentBadgeClasses,
+  formatTestTypeLabel,
+} from '@/lib/utils';
 
 interface AssessmentDetails {
   id: string;
@@ -27,6 +33,8 @@ interface AssessmentDetails {
   assessment_code: string;
   instructions: string;
   year: number;
+  department?: string;
+  test_type?: string;
   duration_minutes: number;
   total_marks: number;
   passing_marks: number;
@@ -74,9 +82,13 @@ export default function TestInstructionsPage() {
   }, [testId]);
 
   const isYearMismatch = Boolean(test?.year && user?.year && test.year !== user.year);
+  const isDepartmentMismatch = Boolean(
+    test?.department && user?.department && !isDepartmentEligible(test.department, user.department)
+  );
+  const isRestricted = isYearMismatch || isDepartmentMismatch;
 
   const handleStartExam = async () => {
-    if (!agreed || !test || isYearMismatch) return;
+    if (!agreed || !test || isRestricted) return;
 
     // Request fullscreen on start
     try {
@@ -123,23 +135,27 @@ export default function TestInstructionsPage() {
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-8 w-full space-y-6">
-      {/* Year Mismatch Warning Banner */}
-      {isYearMismatch && (
+      {/* Year / Department Mismatch Warning Banner */}
+      {isRestricted && (
         <div className="p-5 bg-rose-50 border border-rose-300 rounded-3xl text-rose-900 shadow-sm flex items-start gap-4">
           <div className="w-10 h-10 rounded-2xl bg-rose-100 flex items-center justify-center text-rose-600 shrink-0">
             <Lock className="w-5 h-5" />
           </div>
           <div className="space-y-1">
             <h3 className="text-base font-bold text-rose-950 flex items-center gap-2">
-              <span>Access Denied (403): Academic Year Mismatch</span>
+              <span>
+                Access Denied (403):{' '}
+                {isYearMismatch ? 'Academic Year Mismatch' : 'Department Restriction'}
+              </span>
               <span className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-rose-200 text-rose-800">
                 RESTRICTED
               </span>
             </h3>
             <p className="text-xs text-rose-800 leading-relaxed">
-              This assessment is configured strictly for <strong>{ordinalYear(test?.year)} Year</strong> candidates only.
-              You are authenticated as a <strong>{ordinalYear(user?.year)} Year</strong> candidate.
-              Server-side security policies prevent cross-year assessment attempts.
+              {isYearMismatch
+                ? `This assessment is configured strictly for ${ordinalYear(test?.year)} Year candidates only. You are authenticated as a ${ordinalYear(user?.year)} Year candidate.`
+                : `This assessment is assigned strictly to ${formatDepartmentLabel(test?.department)} candidates. You are authenticated in ${user?.department || 'another department'}.`}{' '}
+              Server-side security policies prevent unauthorized cross-department or cross-year attempts.
             </p>
             <div className="pt-2">
               <button
@@ -169,7 +185,7 @@ export default function TestInstructionsPage() {
               <FileCode className="w-3.5 h-3.5 text-indigo-600" />
               <span>JANSONS INSTITUTE OF TECHNOLOGY • OFFICIAL EXAMINATION</span>
             </div>
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-2xl sm:text-3xl font-black text-slate-900">{test?.title}</h1>
               {test?.year && (
                 <span
@@ -179,7 +195,21 @@ export default function TestInstructionsPage() {
                       : 'bg-purple-50 text-purple-700 border-purple-200'
                   }`}
                 >
-                  {ordinalYear(test.year)} Year Assessment
+                  {ordinalYear(test.year)} Year
+                </span>
+              )}
+              {test?.department && (
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-bold border ${departmentBadgeClasses(
+                    test.department
+                  )}`}
+                >
+                  {formatDepartmentLabel(test.department)}
+                </span>
+              )}
+              {test?.test_type && (
+                <span className="px-3 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  {formatTestTypeLabel(test.test_type)}
                 </span>
               )}
             </div>
@@ -271,11 +301,11 @@ export default function TestInstructionsPage() {
 
         {/* Honor Code Checkbox */}
         <div className="pt-3 border-t border-slate-100">
-          <label className={`flex items-start gap-3 ${isYearMismatch ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer group'}`}>
+          <label className={`flex items-start gap-3 ${isRestricted ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer group'}`}>
             <input
               type="checkbox"
               checked={agreed}
-              disabled={isYearMismatch}
+              disabled={isRestricted}
               onChange={(e) => setAgreed(e.target.checked)}
               className="mt-1 w-4 h-4 rounded text-indigo-600 bg-white border-slate-300 focus:ring-indigo-500 cursor-pointer disabled:cursor-not-allowed"
             />
@@ -288,10 +318,16 @@ export default function TestInstructionsPage() {
         {/* Start Button */}
         <button
           onClick={handleStartExam}
-          disabled={!agreed || isYearMismatch}
+          disabled={!agreed || isRestricted}
           className="w-full py-4 px-6 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:hover:bg-indigo-600 text-white font-bold rounded-xl transition shadow-md shadow-indigo-600/20 flex items-center justify-center gap-2 text-sm disabled:cursor-not-allowed"
         >
-          <span>{isYearMismatch ? 'Assessment Restricted by Academic Year' : 'Enter Fullscreen & Begin Assessment'}</span>
+          <span>
+            {isYearMismatch
+              ? 'Assessment Restricted by Academic Year'
+              : isDepartmentMismatch
+              ? 'Assessment Restricted by Department'
+              : 'Enter Fullscreen & Begin Assessment'}
+          </span>
           <ArrowRight className="w-4 h-4" />
         </button>
       </div>

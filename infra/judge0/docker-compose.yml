@@ -1,0 +1,116 @@
+# ==============================================================================
+# Code Arena - Self-Hosted Judge0 CE / Extra CE Docker Compose Template
+# ==============================================================================
+# IMPORTANT:
+#   - Do NOT run in production without college IT approval and hardware sizing.
+#   - Copy .env.example -> .env and judge0.conf.example -> judge0.conf first.
+#   - Bound to 127.0.0.1 only; expose exclusively via outbound cloudflared tunnel.
+
+x-judge0-common: &judge0-common
+  image: ${JUDGE0_IMAGE:-judge0/judge0:1.13.1}
+  volumes:
+    - ./judge0.conf:/judge0.conf:ro
+  privileged: true
+  restart: unless-stopped
+  env_file:
+    - .env
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  networks:
+    - judge0-internal
+
+services:
+  server:
+    <<: *judge0-common
+    container_name: codearena-judge0-server
+    command: ["./scripts/server"]
+    ports:
+      # Loopback-only binding: never expose Judge0 directly to LAN or public internet
+      - "127.0.0.1:${JUDGE0_BIND_PORT:-2358}:2358"
+    mem_limit: ${JUDGE0_SERVER_MEM_LIMIT:-2g}
+    pids_limit: ${JUDGE0_SERVER_PIDS_LIMIT:-512}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS -H \"X-Auth-Token: $${AUTHN_TOKEN}\" http://127.0.0.1:2358/about >/dev/null || exit 1"
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  workers:
+    <<: *judge0-common
+    container_name: codearena-judge0-workers
+    command: ["./scripts/workers"]
+    # Tune mem_limit and pids_limit after confirming Dell Blade Server specs and worker COUNT
+    mem_limit: ${JUDGE0_WORKERS_MEM_LIMIT:-8g}
+    pids_limit: ${JUDGE0_WORKERS_PIDS_LIMIT:-4096}
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f resque >/dev/null || pgrep -f workers >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  db:
+    image: postgres:16.2-alpine
+    container_name: codearena-judge0-db
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-judge0}
+      POSTGRES_USER: ${POSTGRES_USER:-judge0}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-judge0} -d ${POSTGRES_DB:-judge0}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - judge0-internal
+
+  redis:
+    image: redis:7.2.4-alpine
+    container_name: codearena-judge0-redis
+    restart: unless-stopped
+    command:
+      [
+        "sh",
+        "-c",
+        "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""
+      ]
+    env_file:
+      - .env
+    volumes:
+      - redis-data:/data
+    mem_limit: ${REDIS_MEM_LIMIT:-1g}
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - judge0-internal
+
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+
+networks:
+  judge0-internal:
+    driver: bridge

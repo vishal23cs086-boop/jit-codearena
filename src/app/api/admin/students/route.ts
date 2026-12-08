@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getStudentsWithDetails, upsertStudentInDb, recordActivityLogInDb, findStudentByRegNo } from '@/lib/turso';
+import {
+  getStudentsWithDetails,
+  upsertStudentInDb,
+  recordActivityLogInDb,
+  findStudentByRegNo,
+  hashPassword,
+} from '@/lib/turso';
+import { normalizeStudentDepartment } from '@/lib/students/bulkImport';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -11,12 +18,14 @@ export async function GET(req: NextRequest) {
     const deptParam = searchParams?.get('department');
     const statusParam = searchParams?.get('status');
     const searchParam = searchParams?.get('search');
+    const includeArchivedParam = searchParams?.get('includeArchived');
 
     const filters: {
       year?: number;
       department?: string;
       status?: string;
       search?: string;
+      includeArchived?: boolean;
     } = {};
 
     if (yearParam && yearParam !== 'all') {
@@ -30,6 +39,9 @@ export async function GET(req: NextRequest) {
     }
     if (searchParam && searchParam.trim()) {
       filters.search = searchParam.trim();
+    }
+    if (includeArchivedParam === 'true') {
+      filters.includeArchived = true;
     }
 
     const students = await getStudentsWithDetails(filters);
@@ -71,16 +83,18 @@ export async function POST(req: NextRequest) {
     const studentId = `std-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const email = `${cleanRegNo.toLowerCase()}@student.jit.edu`;
 
+    const normalizedDept = normalizeStudentDepartment(department);
+
     await upsertStudentInDb({
       id: studentId,
       register_number: cleanRegNo,
       full_name: fullName.trim(),
       email,
-      department: department.trim(),
+      department: normalizedDept,
       year: Number(year),
       section: section || 'A',
       phone: phone || '',
-      password_hash: password || 'Student@123',
+      password_hash: hashPassword(password || cleanRegNo),
       status: 'active',
     });
 

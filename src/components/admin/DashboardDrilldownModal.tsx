@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { formatScore } from '@/lib/utils';
 import {
   X,
   Search,
@@ -27,12 +28,16 @@ export type DrilldownCategory =
 
 interface DashboardDrilldownModalProps {
   category: DrilldownCategory | null;
+  department?: string;
+  year?: string;
   onClose: () => void;
   onSelectStudent?: (studentId: string) => void;
 }
 
 export const DashboardDrilldownModal: React.FC<DashboardDrilldownModalProps> = ({
   category,
+  department = 'all',
+  year = 'all',
   onClose,
   onSelectStudent,
 }) => {
@@ -50,7 +55,10 @@ export const DashboardDrilldownModal: React.FC<DashboardDrilldownModalProps> = (
   const fetchRecords = async (cat: DrilldownCategory) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/admin/dashboard-drilldown?category=${cat}`);
+      const params = new URLSearchParams({ category: cat });
+      if (department && department !== 'all') params.set('department', department);
+      if (year && year !== 'all') params.set('year', year);
+      const res = await fetch(`/api/admin/dashboard-drilldown?${params.toString()}`);
       const data = await res.json();
       if (data.success && Array.isArray(data.records)) {
         setRecords(data.records);
@@ -69,7 +77,7 @@ export const DashboardDrilldownModal: React.FC<DashboardDrilldownModalProps> = (
     if (category) {
       fetchRecords(activeTab);
     }
-  }, [category, activeTab]);
+  }, [category, activeTab, department, year]);
 
   if (!category) return null;
 
@@ -470,7 +478,7 @@ export const DashboardDrilldownModal: React.FC<DashboardDrilldownModalProps> = (
                           <td className="py-3 px-3 font-mono font-bold text-indigo-600">{c.register_number}</td>
                           <td className="py-3 px-3 font-semibold text-slate-800">{c.assessment_title}</td>
                           <td className="py-3 px-3 text-center font-mono font-bold text-emerald-600">
-                            {c.score}/{c.max_score}
+                            {formatScore(c.score)}/{c.max_score}
                           </td>
                           <td className="py-3 px-3 text-center font-mono font-bold text-slate-900">
                             {c.percentage}%

@@ -6,6 +6,7 @@ import { useAuth } from '@/context/AuthContext';
 import { fetchTests, fetchMyAttempts } from '@/lib/db';
 import { Test, TestAttempt } from '@/types';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { formatScore, formatDepartmentLabel, departmentBadgeClasses, formatTestTypeLabel } from '@/lib/utils';
 import {
   GraduationCap,
   Award,
@@ -86,7 +87,7 @@ export default function StudentDashboardPage() {
   );
   const avgScore =
     testsCompletedCount > 0
-      ? (completedAttempts.reduce((acc, curr) => acc + (curr.score || 0), 0) / testsCompletedCount).toFixed(1)
+      ? formatScore(completedAttempts.reduce((acc, curr) => acc + (curr.score || 0), 0) / testsCompletedCount)
       : null;
   const avgTimeSeconds =
     testsCompletedCount > 0
@@ -213,9 +214,17 @@ export default function StudentDashboardPage() {
                 className="glass-card rounded-3xl p-6 sm:p-7 border border-indigo-200 hover:border-indigo-300 shadow-sm hover:shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-6 transition-all duration-300"
               >
                 <div className="space-y-2 max-w-2xl">
-                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-                    <span>ACTIVE ASSESSMENT</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                      <span>ACTIVE ASSESSMENT</span>
+                    </div>
+                    <span className={`px-2.5 py-1 rounded-full font-bold text-[10px] border ${departmentBadgeClasses(t.department)}`}>
+                      {formatDepartmentLabel(t.department)}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full font-bold text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {formatTestTypeLabel(t.test_type)}
+                    </span>
                   </div>
                   <h3 className="text-xl font-bold text-slate-900">{t.title}</h3>
                   <p className="text-xs text-slate-600 leading-relaxed">{t.description}</p>
@@ -324,7 +333,7 @@ export default function StudentDashboardPage() {
                     </p>
                   </div>
                   <div className="text-right">
-                    <div className="text-lg font-bold text-emerald-600">{att.score} pts</div>
+                    <div className="text-lg font-bold text-emerald-600">{formatScore(att.score)} pts</div>
                     <Link
                       href={`/student/test/${att.test_id}/result`}
                       className="text-[11px] text-indigo-600 hover:underline font-medium"

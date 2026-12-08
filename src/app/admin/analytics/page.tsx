@@ -21,6 +21,7 @@ import {
 import { fetchAttempts, fetchStudents } from '@/lib/db';
 import { TestAttempt, StudentProfile } from '@/types';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { formatScore, roundScore } from '@/lib/utils';
 
 export default function AdminAnalyticsPage() {
   const [loading, setLoading] = useState(true);
@@ -77,7 +78,7 @@ export default function AdminAnalyticsPage() {
     : 100;
 
   const totalScoreSum = attempts.reduce((acc, a) => acc + (a.score || 0), 0);
-  const cohortAverage = (totalScoreSum / totalAttempts).toFixed(1);
+  const cohortAverage = formatScore(totalScoreSum / totalAttempts);
 
   const fastestAttempt = attempts.reduce((fastest, a) => {
     if (!a.time_taken_seconds) return fastest;
@@ -125,7 +126,7 @@ export default function AdminAnalyticsPage() {
 
   const deptPerformanceData = Object.entries(deptMap).map(([department, data]) => ({
     department,
-    avgScore: Math.round(data.totalScore / data.count),
+    avgScore: roundScore(data.totalScore / data.count),
     students: data.count,
   }));
 

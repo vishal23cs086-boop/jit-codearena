@@ -27,6 +27,15 @@ import {
 import { EmptyState } from '@/components/ui/EmptyState';
 import { DashboardDrilldownModal, DrilldownCategory } from '@/components/admin/DashboardDrilldownModal';
 import { StudentProfileDrawer } from '@/components/admin/StudentProfileDrawer';
+import {
+  TEST_DEPARTMENTS,
+  ACADEMIC_YEARS,
+  formatDepartmentLabel,
+  departmentBadgeClasses,
+  formatTestTypeLabel,
+  normalizeDepartment,
+  ordinalYear,
+} from '@/lib/utils';
 
 interface DashboardStats {
   totalStudents: number;
@@ -74,6 +83,8 @@ export default function AdminDashboardPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [drilldownCategory, setDrilldownCategory] = useState<DrilldownCategory | null>(null);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const [filterDepartment, setFilterDepartment] = useState<string>('all');
+  const [filterYear, setFilterYear] = useState<string>('all');
 
   // Reset Completed Count state
   const [showResetModal, setShowResetModal] = useState(false);
@@ -83,9 +94,17 @@ export default function AdminDashboardPage() {
   const loadData = async (silent = false) => {
     if (!silent) setRefreshing(true);
     try {
+      const statsParams = new URLSearchParams({ _t: String(Date.now()) });
+      if (filterDepartment !== 'all') statsParams.set('department', filterDepartment);
+      if (filterYear !== 'all') statsParams.set('year', filterYear);
+
+      const assessParams = new URLSearchParams({ _t: String(Date.now()) });
+      if (filterDepartment !== 'all') assessParams.set('department', filterDepartment);
+      if (filterYear !== 'all') assessParams.set('year', filterYear);
+
       const [statsRes, assessRes, studentStatsRes] = await Promise.all([
-        fetch(`/api/admin/dashboard-stats?_t=${Date.now()}`, { cache: 'no-store' }),
-        fetch(`/api/admin/assessments?_t=${Date.now()}`, { cache: 'no-store' }),
+        fetch(`/api/admin/dashboard-stats?${statsParams.toString()}`, { cache: 'no-store' }),
+        fetch(`/api/admin/assessments?${assessParams.toString()}`, { cache: 'no-store' }),
         fetch(`/api/admin/student-stats?_t=${Date.now()}`, { cache: 'no-store' }),
       ]);
       const statsJson = await statsRes.json();
@@ -115,7 +134,7 @@ export default function AdminDashboardPage() {
       loadData(true);
     }, 8000);
     return () => clearInterval(interval);
-  }, []);
+  }, [filterDepartment, filterYear]);
 
   const handleResetCompletedCount = async () => {
     try {
@@ -240,6 +259,60 @@ export default function AdminDashboardPage() {
             <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
             <span>Export Reports</span>
           </Link>
+        </div>
+      </div>
+
+      {/* Department & Academic Year Dashboard Filters */}
+      <div className="bg-white/90 backdrop-blur-xl rounded-2xl p-4 border border-slate-200/90 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs">
+          <span className="font-bold text-slate-700 uppercase tracking-wider text-[11px]">Scope Filter:</span>
+          <span className="text-slate-500">
+            {filterDepartment === 'all' ? 'All Departments' : formatDepartmentLabel(filterDepartment)} •{' '}
+            {filterYear === 'all' ? 'All Academic Years' : `${ordinalYear(Number(filterYear))} Year`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={filterDepartment}
+            onChange={(e) => setFilterDepartment(e.target.value)}
+            aria-label="Filter dashboard by department"
+            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">All Departments (Admin View)</option>
+            {TEST_DEPARTMENTS.map((d) => (
+              <option key={d} value={d}>
+                {formatDepartmentLabel(d)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={filterYear}
+            onChange={(e) => setFilterYear(e.target.value)}
+            aria-label="Filter dashboard by academic year"
+            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">All Academic Years</option>
+            {ACADEMIC_YEARS.map((y) => (
+              <option key={y} value={String(y)}>
+                {ordinalYear(y)} Year
+              </option>
+            ))}
+          </select>
+
+          {(filterDepartment !== 'all' || filterYear !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setFilterDepartment('all');
+                setFilterYear('all');
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700"
+            >
+              Reset Filters
+            </button>
+          )}
         </div>
       </div>
 
@@ -500,44 +573,86 @@ export default function AdminDashboardPage() {
             </Link>
           </div>
 
-          {liveAssessments.length > 0 ? (
+          {assessments.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {liveAssessments.map((test) => (
-                <div
-                  key={test.id}
-                  className="p-5 rounded-2xl border border-emerald-100 bg-emerald-50/20 space-y-3 relative overflow-hidden"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 uppercase tracking-wider">
-                        LIVE NOW • YEAR {test.year}
-                      </span>
-                      <h4 className="font-bold text-slate-900 text-sm mt-1">{test.title}</h4>
-                      <p className="text-xs text-slate-500 font-mono mt-0.5">Code: {test.code || 'N/A'}</p>
+              {assessments.map((test) => {
+                const isLive = test.status === 'live';
+                const deptBadge = departmentBadgeClasses(test.department);
+                return (
+                  <div
+                    key={test.id}
+                    className={`p-5 rounded-2xl border space-y-3 relative overflow-hidden ${
+                      isLive
+                        ? 'border-emerald-200 bg-emerald-50/20'
+                        : 'border-slate-200 bg-slate-50/40'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                              isLive
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {isLive ? 'LIVE NOW' : String(test.status || 'draft').toUpperCase()} • YEAR {test.year}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${deptBadge}`}>
+                            {formatDepartmentLabel(normalizeDepartment(test.department))}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            {formatTestTypeLabel(test.test_type)}
+                          </span>
+                        </div>
+                        <h4 className="font-bold text-slate-900 text-sm mt-1">{test.title}</h4>
+                        <p className="text-xs text-slate-500 font-mono">Code: {test.code || test.id.slice(0, 8)}</p>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-4 text-xs text-slate-600 pt-2 border-t border-emerald-100/60">
-                    <div className="flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      <span>{test.duration}m</span>
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 text-[11px]">
+                      <div className="bg-white/80 rounded-xl p-2 border border-slate-100">
+                        <span className="text-slate-400 block text-[10px]">Participants</span>
+                        <strong className="text-slate-900 font-mono">{test.participant_count ?? 0}</strong>
+                      </div>
+                      <div className="bg-white/80 rounded-xl p-2 border border-slate-100">
+                        <span className="text-slate-400 block text-[10px]">Submissions</span>
+                        <strong className="text-emerald-700 font-mono">{test.submission_count ?? 0}</strong>
+                      </div>
+                      <div className="bg-white/80 rounded-xl p-2 border border-slate-100">
+                        <span className="text-slate-400 block text-[10px]">Avg / Top</span>
+                        <strong className="text-indigo-700 font-mono">
+                          {test.average_score ?? 0} / {test.top_score ?? 0}
+                        </strong>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5 text-slate-400" />
-                      <span>Year {test.year}</span>
-                    </div>
-                    <div className="flex items-center gap-1 ml-auto">
-                      <span className="font-bold text-emerald-700">{test.total_marks || 100} Marks</span>
+
+                    <div className="flex items-center justify-between gap-3 text-xs text-slate-600 pt-1">
+                      <div className="flex items-center gap-3">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5 text-slate-400" />
+                          {test.duration}m
+                        </span>
+                        <span className="font-bold text-slate-800">{test.total_marks || 100} Marks</span>
+                      </div>
+                      <Link
+                        href={`/admin/rankings?testId=${test.id}`}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800"
+                      >
+                        <Award className="w-3.5 h-3.5" />
+                        <span>View Rankings</span>
+                      </Link>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="p-8 text-center bg-slate-50/60 rounded-2xl border border-dashed border-slate-200">
               <Layers className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-              <p className="text-xs font-semibold text-slate-600">No examination is currently running live.</p>
-              <p className="text-[11px] text-slate-400 mt-1">Publish an assessment from the Assessments tab to initiate live invigilation.</p>
+              <p className="text-xs font-semibold text-slate-600">No examinations match the selected Department/Year filter.</p>
+              <p className="text-[11px] text-slate-400 mt-1">Create or publish an assessment from the Assessments tab, or clear filters.</p>
             </div>
           )}
         </div>
@@ -590,6 +705,8 @@ export default function AdminDashboardPage() {
       {/* DASHBOARD DRILL-DOWN MODAL */}
       <DashboardDrilldownModal
         category={drilldownCategory}
+        department={filterDepartment}
+        year={filterYear}
         onClose={() => setDrilldownCategory(null)}
         onSelectStudent={(studentId) => {
           setSelectedStudentId(studentId);

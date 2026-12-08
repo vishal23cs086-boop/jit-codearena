@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifySessionToken } from '@/lib/session';
 import { getTursoClient, validateStudentAccountAndSession } from '@/lib/turso';
+import {
+  formatDepartmentLabel,
+  isDepartmentEligible,
+  normalizeDepartment,
+  normalizeTestType,
+} from '@/lib/utils';
 
 export async function GET(req: NextRequest) {
   try {
@@ -40,6 +46,7 @@ export async function GET(req: NextRequest) {
 
     const student = validation.student;
     const studentYear = Number(student.year || 2);
+    const studentDept = normalizeDepartment(student.department);
     const client = getTursoClient();
 
     // Query assessments strictly for this student's academic year, non-archived, non-draft
@@ -54,13 +61,18 @@ export async function GET(req: NextRequest) {
     const assessments = [];
 
     for (const row of testsRes.rows) {
+      const testDept = normalizeDepartment(row.department);
+      if (!isDepartmentEligible(student.department, testDept)) {
+        continue;
+      }
+
       const testId = String(row.id);
 
-      // Check student's attempt
+      // Check student's attempt (excluding reset attempts)
       const attRes = await client.execute({
         sql: `SELECT id, status, score, max_score, start_time, end_time
               FROM test_attempts
-              WHERE student_id = ? AND test_id = ?
+              WHERE student_id = ? AND test_id = ? AND status != 'reset'
               ORDER BY start_time DESC LIMIT 1`,
         args: [student.id, testId],
       });
@@ -105,6 +117,10 @@ export async function GET(req: NextRequest) {
         assessment_code: row.code ? String(row.code) : '',
         instructions: row.instructions ? String(row.instructions) : '',
         year: studentYear,
+        department: testDept,
+        department_label: formatDepartmentLabel(testDept),
+        question_bank: row.question_bank ? String(row.question_bank) : 'default',
+        test_type: normalizeTestType(row.test_type),
         duration: Number(row.duration || 60),
         duration_minutes: Number(row.duration || 60),
         duration_seconds: Number(row.duration || 60) * 60,
@@ -133,6 +149,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       success: true,
       year: studentYear,
+      department: studentDept,
       assessments,
     });
   } catch (error: any) {
